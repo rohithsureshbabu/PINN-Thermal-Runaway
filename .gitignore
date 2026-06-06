@@ -1,0 +1,13 @@
+.idea/
+.vscode/
+__pycache__/
+*.pyc
+.venv/
+
+# script output and datasets
+results/
+models/
+data/
+
+# private
+notes/

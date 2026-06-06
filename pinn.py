@@ -8,22 +8,22 @@ from torch.autograd import grad
 import matplotlib.pyplot as plt
 
 
-# Physical and geometric parameters 
-Lx, Ly       = 0.1, 0.02           
-T0           = 298.0               
-T_surface    = 500.0                
-T_inf        = 298.0                
-k_regions    = {  # Don't change                  
-    'collector': (200, 200),         
+# Physical and geometric parameters
+Lx, Ly       = 0.1, 0.02
+T0           = 298.0
+T_surface    = 500.0
+T_inf        = 298.0
+k_regions    = {  # Don't change
+    'collector': (200, 200),
     'separator': (0.5, 0.2),
     'electrode': (5, 3)
 }
-rho_cp       = 2e6               
-h_conv       = 50.0              
+rho_cp       = 2e6
+h_conv       = 50.0
 device       = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
 
-# PINN definition
+# network
 class ThermalPINN(nn.Module):
     def __init__(self, layers):
         super().__init__()
@@ -44,11 +44,11 @@ class ThermalPINN(nn.Module):
 
 
 
-# Region selector: returns kx, ky based on (x,y)
+# conductivity of the layer at this y
 def select_conductivity(x, y):
     kx = torch.zeros_like(x)
     ky = torch.zeros_like(x)
-    # Custom collector, electrolyte and separator mask
+    # layers along y: collector / electrode / separator
     mask1 = (y < Ly / 10)
     mask2 = (y >= Ly / 10) & (y < 8 * Ly / 10)
     mask3 = (y >= 8 * Ly / 10)
@@ -62,14 +62,14 @@ def isc_heat_source(x):
     source_zone = x < 0.005   #Nail zone
     return Q_val * source_zone.float()
 
-# Loss components
+# losses
 def loss_pde(model, x, y, t):
     x.requires_grad_(True)
     y.requires_grad_(True)
     t.requires_grad_(True)
     T = model(x, y, t)
     kx, ky = select_conductivity(x, y)
-    
+
     T_t = grad(T, t, grad_outputs=torch.ones_like(T), create_graph=True)[0]
     T_x = grad(T, x, grad_outputs=torch.ones_like(T), create_graph=True)[0]
     T_xx = grad(T_x, x, grad_outputs=torch.ones_like(T), create_graph=True)[0]
@@ -96,19 +96,19 @@ def loss_bc(model, x_bc, y_bc, t_bc):
     t_bc = t_bc.clone().detach().requires_grad_()
 
     # Dirichlet: Left boundary: x = 0
-    # already defined in the PINN class to concatenate T surface 
+    # already defined in the PINN class to concatenate T surface
     # as T = Tsurface + x.NN
 
     # Right boundary: x = Lx, convective
     xR = Lx * torch.ones_like(y_bc)
-    xR = xR.clone().detach().requires_grad_() 
+    xR = xR.clone().detach().requires_grad_()
     TR = model(xR, y_bc, t_bc)
     TR_x = torch.autograd.grad(TR, xR,
               grad_outputs=torch.ones_like(TR), create_graph=True)[0]
     kxR, _ = select_conductivity(xR, y_bc)
     bc2 = torch.mean(( -kxR * TR_x - h_conv*(TR - T_inf) )**2)
 
-    # Bottom: y = 0, Neumann (insulated) 
+    # Bottom: y = 0, Neumann (insulated)
     y0 = torch.zeros_like(x_bc)
     y0 = y0.clone().detach().requires_grad_()
     Tb = model(x_bc, y0, t_bc)
@@ -116,7 +116,7 @@ def loss_bc(model, x_bc, y_bc, t_bc):
               grad_outputs=torch.ones_like(Tb), create_graph=True)[0]
     bc3 = torch.mean(Tb_y**2)
 
-    # Top: y = Ly, Neumann (insulated) 
+    # Top: y = Ly, Neumann (insulated)
     yT = Ly * torch.ones_like(x_bc)
     yT = yT.clone().detach().requires_grad_()
     Tt = model(x_bc, yT, t_bc)
@@ -135,7 +135,7 @@ def loss_energy_balance(model, x, y, tf):
     return energy
 
 
-# Training loop
+# training
 model = ThermalPINN([3, 60, 60, 60, 1]).to(device)
 opt = torch.optim.Adam(model.parameters(), lr=1e-3)
 loss_history = []
