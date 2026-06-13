@@ -72,15 +72,13 @@ def loss_pde(model, x, y, t):
 
     T_t = grad(T, t, grad_outputs=torch.ones_like(T), create_graph=True)[0]
     T_x = grad(T, x, grad_outputs=torch.ones_like(T), create_graph=True)[0]
-    T_xx = grad(T_x, x, grad_outputs=torch.ones_like(T), create_graph=True)[0]
     T_y = grad(T, y, grad_outputs=torch.ones_like(T), create_graph=True)[0]
-    T_yy = grad(T_y, y, grad_outputs=torch.ones_like(T), create_graph=True)[0]
 
     q_dot = isc_heat_source(x)
 
 # Loss function
-    res = rho_cp * T_t - (kx * T_xx + grad(kx * T_x, x, grad_outputs=torch.ones_like(T), create_graph=True)[0]) \
-          - (ky * T_yy + grad(ky * T_y, y, grad_outputs=torch.ones_like(T), create_graph=True)[0]) + q_dot
+    res = rho_cp * T_t - grad(kx * T_x, x, grad_outputs=torch.ones_like(T), create_graph=True)[0] \
+          - grad(ky * T_y, y, grad_outputs=torch.ones_like(T), create_graph=True)[0] - q_dot
     return torch.mean(res ** 2)
 
 
