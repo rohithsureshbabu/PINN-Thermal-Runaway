@@ -1,0 +1,44 @@
+# experiment settings: network, loss weights, training and physics switches
+
+baseline:
+  description: "Original model: constant ISC heat source (reproduces initial behavior)"
+  network_layers: [3, 60, 60, 60, 1]  # Single temperature output
+  loss_weights:
+    pde: 1e13       # Weight for heat conduction PDE residuals
+    ic: 1e5         # Weight for initial condition (T(x,y,0) = T0)
+    bc: 1e8         # Weight for boundary conditions
+    energy: 1e8     # Weight for overall energy balance
+  training:
+    epochs: 10000
+    nf: 2000        # Collocation points sampled in domain for PDE
+    nb: 500         # Boundary and IC points
+    learning_rate: 1e-3
+  physics:
+    arrhenius_enabled: false
+    isc_enabled: true
+    isc_constant_q: 4e7  # Constant heat source [W/m³]
+
+arrhenius_only:
+  description: "Arrhenius reactions, no ISC initiation (global exothermic)"
+  network_layers: [3, 60, 60, 60, 5]  # 5 outputs: [T, y_1, y_2, y_3, y_4]
+  loss_weights:
+    pde: 1e13
+    kinetics: 1e-3  # Weight for ODE residuals (dy_i/dt equations)
+    ic: 1e5
+    bc: 1e8
+  training:
+    epochs: 10000
+    nf: 2000
+    nb: 500
+    learning_rate: 1e-3
+  physics:
+    arrhenius_enabled: true
+    isc_enabled: false
+    # Arrhenius kinetics: 4 decomposition stages
+    # Stage 1 (Cathode): 150 kJ/mol, Stage 2 (Electrolyte): 120 kJ/mol, etc.
+    arrhenius:
+      E_arr: [150e3, 120e3, 100e3, 80e3]  # Activation energies [J/mol]
+      A_arr: [1e14, 2e13, 1e13, 5e12]    # Pre-exponential factors [W/m³]
+      m_arr: [0.0, 0.5, 0.0, 1.0]        # Reaction orders (zero/first/mixed order)
+      y0_arr: [0.4, 0.5, 0.2, 0.1]       # Initial mass fractions available
+      B_arr: [1e3, 5e2, 2e2, 1e2]        # Depletion rate constants [1/s]
