@@ -326,3 +326,29 @@ plt.tight_layout()
 plt.show()
 '''
 # %%
+
+
+# ISC initiation (nail penetration): heating ramps up while the separator is damaged and stops
+# once it is fully shorted, then the reactions have to carry on. Not in loss_pde yet,
+# ISC_ENABLED is not used anywhere.
+
+def isc_heat_ramp(x, t, Q_max=1e7, tau_ISC=5.0, t_isc_end=15.0):
+    """ISC joule heat [W/m^3] in the nail zone, Q_max*(1 - exp(-t/tau)) until t_isc_end, then 0. x, t: (N, 1)"""
+    # nail zone, x < 5 mm
+    isc_zone = (x < 0.005).float()
+
+    # exponential ramp: 0 at t=0, 63% of Q_max at t=tau, 99% at 5*tau
+    ramp = 1.0 - torch.exp(-t / tau_ISC)
+
+    # after t_isc_end the separator is fully shorted and the heating stops
+    active = (t <= t_isc_end).float()
+
+    return Q_max * ramp * active * isc_zone
+
+# parameters of the ISC heat; the flag is for later, when it goes into loss_pde
+ISC_ENABLED = False
+ISC_PARAMS = {
+    'Q_max': 1e7,      # Maximum resistive heat [W/m³]
+    'tau': 5.0,        # Time constant for resistance growth [s]
+    't_end': 15.0      # Time when separator is fully breached [s]
+}
