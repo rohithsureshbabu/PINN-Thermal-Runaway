@@ -1,58 +1,60 @@
-"""Generate synthetic ARC (Accelerating Rate Calorimetry) curves as ground truth."""
-import numpy as np
-from scipy.integrate import odeint
-import pandas as pd
+"""Synthetic adiabatic ARC curve from the lumped version of the reaction model (same kinetics as the PINN, see kinetics.py).
+
+    rho*cp dT/dt = sum(H_i r_i),   dy_i/dt = -r_i
+
+It starts at 400 K, just above where the SEI decomposition becomes visible in a heat-wait-seek
+test, so there is slow self-heating first and the runaway after about 5 min. This is not a
+measurement of a real cell, it is only for testing the loader and the evaluation.
+"""
 import os
 
-# Thermal properties of cylindrical cell (18650 format)
-rho_cp = 2e6      # Volumetric heat capacity [J/m³·K]
-h_conv = 50.0     # Convection coefficient [W/m²·K]
-T_inf = 298.0     # Ambient temperature [K]
-T_initial = 298.0 # Initial cell temperature [K]
-R_gas = 8.314     # Universal gas constant [J/(mol·K)]
+import numpy as np
+import pandas as pd
+from scipy.integrate import solve_ivp
 
-# Illustrative Arrhenius parameters (not fitted to a specific cell)
-E_arr = np.array([150e3, 120e3, 100e3, 80e3])  # Activation energies [J/mol]
-A_arr = np.array([1e14, 2e13, 1e13, 5e12])    # Pre-exponential factors [W/m³]
-m_arr = np.array([0.0, 0.5, 0.0, 1.0])        # Reaction orders
-B_arr = np.array([1e3, 5e2, 2e2, 1e2])        # Depletion rate constants [1/s]
+import kinetics
 
-def arrhenius_heat(T, y_array):
-    """Total exothermic heat from all decomposition stages."""
-    q_total = 0.0
-    for i in range(4):
-        exp_term = np.exp(-E_arr[i] / (R_gas * T))
-        q_i = A_arr[i] * exp_term * (y_array[i] ** m_arr[i])
-        q_total += q_i
-    return q_total
+rho_cp = 2e6        # Volumetric heat capacity [J/(m^3 K)]
+T_initial = 400.0   # Start temperature [K]
+t_end = 600.0       # Simulated time [s]
 
-def thermal_runaway_ode(state, t):
-    """ODE system: 1 thermal + 4 kinetic equations."""
-    T, y1, y2, y3, y4 = state
-    y_array = np.array([y1, y2, y3, y4])
+E = np.array(kinetics.E_ACT)
+K0 = np.array(kinetics.K0)
+H = np.array(kinetics.H_VOL)
+Y0 = np.array(kinetics.Y0)
 
-    q_total = arrhenius_heat(T, y_array)
-    dT_dt = (q_total - h_conv * (T - T_inf)) / rho_cp
 
-    dy_dt = np.zeros(4)
-    for i in range(4):
-        k_i = B_arr[i] * np.exp(-E_arr[i] / (R_gas * T))
-        dy_dt[i] = -k_i * y_array[i]
+def thermal_runaway_ode(t, state):
+    """state = [T, y1..y4]: adiabatic energy balance and first order depletion"""
+    T = state[0]
+    y = np.maximum(state[1:], 0.0)
+    r = K0 * np.exp(-E / (kinetics.R_GAS * T)) * y
+    return np.concatenate([[np.sum(H * r) / rho_cp], -r])
 
-    return np.concatenate([[dT_dt], dy_dt])
 
-# Generate and save ground truth
-os.makedirs('data', exist_ok=True)
-t = np.linspace(0, 300, 301)
-y0 = np.concatenate([[T_initial], np.array([0.4, 0.5, 0.2, 0.1])])
-sol = odeint(thermal_runaway_ode, y0, t)
+def generate(path='data/arc_synthetic_nmc_100.csv'):
+    t = np.linspace(0, t_end, int(t_end) + 1)
+    # very stiff once the runaway starts, so LSODA (odeint blew up here)
+    sol = solve_ivp(thermal_runaway_ode, (0, t_end),
+                    np.concatenate([[T_initial], Y0]), t_eval=t,
+                    method='LSODA', rtol=1e-8, atol=1e-10)
+    T = sol.y[0]
 
-df = pd.DataFrame({
-    'time_s': t,
-    'T_K': sol[:, 0],
-    'dT_dt_K_s': np.gradient(sol[:, 0], t)
-})
-df.to_csv('data/arc_synthetic_nmc_100.csv', index=False)
+    # sanity check: dT cannot be more than all the reactions can release
+    dT_ad = float(np.sum(H * Y0) / rho_cp)
+    if T.max() - T_initial > 1.001 * dT_ad:
+        raise RuntimeError(f"Integration left the physical range: dT = "
+                           f"{T.max() - T_initial:.0f} K > adiabatic limit {dT_ad:.0f} K")
+    dT_dt = np.gradient(T, t)
 
-T_peak = sol[:, 0].max()
-print(f"✓ Generated: data/arc_synthetic_nmc_100.csv (T_peak={T_peak:.0f} K)")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    pd.DataFrame({'time_s': t, 'T_K': T, 'dT_dt_K_s': dT_dt}).to_csv(path, index=False)
+    return t, T, dT_dt
+
+
+if __name__ == '__main__':
+    t, T, dT_dt = generate()
+    i = int(np.argmax(dT_dt))
+    print("Generated: data/arc_synthetic_nmc_100.csv")
+    print(f"  T_start = {T[0]:.0f} K, T_peak = {T.max():.0f} K")
+    print(f"  max self-heating rate = {dT_dt[i]:.1f} K/s at t = {t[i]:.0f} s")
