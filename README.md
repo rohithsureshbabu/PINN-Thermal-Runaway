@@ -1,119 +1,50 @@
-# 2D Transient Thermal PINN for Battery Cross-section with Internal Short Circuit (ISC)
+# PINN for battery thermal runaway
 
-This repository implements a Physics-Informed Neural Network (PINN) for solving 2D transient heat conduction in a layered battery cell geometry (electrode, separator, and collector), with a localized internal heat source due to an internal short circuit (ISC).
+PINN (PyTorch) for 2D heat conduction in a layered Li-ion cell cross-section with an
+internal short circuit (ISC) hot edge and four Arrhenius decomposition stages. It is trained
+from the PDE, boundary/initial conditions and kinetics only, no measured data.
 
-The network learns the solution to the heat equation:
+> work in progress: a learning project, not a validated cell model. See
+> [what works and what doesn't yet](#what-works-and-what-doesnt-yet) first.
 
-$$
-\rho c_p \frac{\partial T}{\partial t} = \nabla \cdot (k \nabla T) + \dot{q}_{\text{ISC}}
-$$
+## Model
 
-using PyTorch's automatic differentiation, without requiring mesh generation or labeled data.
+rho cp dT/dt = div(k grad T) + q_exo
 
----
+- domain 0.1 m (x) by 0.02 m (y); along y: 10 % collector, 70 % electrode, 20 % separator
+- rho cp = 2e6 J/(m3 K), start 298 K
+- x = 0: fixed at 500 K (built into the network, T = T_surface + x*NN); x = L: convection,
+  h = 50 W/(m2 K) to 298 K; top and bottom insulated
+- heat source: four-stage Arrhenius decomposition (cathode, electrolyte, SEI, propagation),
+  q = A exp(-E/RT) y^m, each stage's mass y depletes. Parameters are illustrative, of the
+  right order of magnitude, not fitted to any cell.
 
-## Physics Setup
+Network: (x, y, t) -> [T, y1..y4], MLP 3-60-60-60-5 with sigmoid, Adam (lr 1e-3,
+10 000 epochs, 2000 collocation points), t in [0, 1]. Loss: heat equation, reaction ODEs,
+initial and boundary conditions.
 
-* **Domain**: 2D rectangular geometry (Length: 0.1 m, Height: 0.02 m)
-* **Material Regions**:
+## Running it
 
-  * **Collector** (bottom layer)
-  * **Electrode** (middle layer)
-  * **Separator** (top layer)
-* **Thermal Properties**:
+Needs Python 3.9+, torch, numpy, scipy, pandas, matplotlib, pyyaml (Nix + direnv or
+pip, see [docs/environment_setup.md](docs/environment_setup.md)).
 
-  * Spatially dependent anisotropic thermal conductivity `(kx, ky)` for each region
-  * Constant volumetric heat capacity: $\rho c_p = 2 \times 10^6 \, \text{J/m}^3\text{K}$
-* **Boundary and Initial Conditions**:
-
-  * **Left boundary (x = 0)**: Dirichlet (fixed at T\_surface = 500 K)
-  * **Right boundary (x = Lx)**: Convective heat loss to ambient (T\_inf = 298 K)
-  * **Top and Bottom (y = 0, y = Ly)**: Neumann (insulated)
-  * **Initial condition**: Uniform temperature T0 = 298 K
-* **Internal Heat Source**:
-
-  * Localized heat generation to simulate ISC (active only near `x < 0.005 m`)
-  * Constant volumetric heat rate (default: 4e7 W/m³)
-
----
-
-## PINN Architecture
-
-* Input: spatial-temporal coordinates `(x, y, t)`
-* Output: predicted temperature `T(x, y, t)`
-* Network structure: fully connected MLP with `Sigmoid` activations
-* Temperature is structured to automatically satisfy the left Dirichlet BC:
-
-  $$
-  T(x, y, t) = T_{\text{surface}} + x \cdot NN(x, y, t)
-  $$
-
----
-
-## Loss Functions
-
-The total loss is composed of multiple physically motivated terms:
-
-1. **Governing PDE residual**:
-
-   * Evaluated via automatic differentiation
-   * Includes spatial variation of thermal conductivity
-2. **Initial condition loss**:
-
-   * Penalizes deviation from T0 at $t = 0$
-3. **Boundary condition loss**:
-
-   * Includes convective and insulated boundaries
-4. **Energy balance loss**:
-
-   * Ensures net energy input results in appropriate temperature rise over time
-
-Each term is scaled to improve training stability.
-
----
-
-## Training Details
-
-* Optimizer: Adam (`lr = 1e-3`)
-* Epochs: 10,000
-* Training data:
-
-  * 2000 collocation points (PDE)
-  * 500 points for BCs and initial condition
-* Training is done on GPU if available, otherwise CPU
-
----
-
-## Outputs
-
-* Plots showing evolution of each loss term over epochs (PDE, IC, BC, energy)
-* Temperature contour plot at a selected evaluation time (e.g., t = 30 s)
-* (Optional) 1D temperature profile and 3D surface visualization
-
----
-
-## File Structure
-
-```
-thermal_pinn/
-├── main.py        # Contains model, training loop, and plotting
-└── README.md      # Model description and usage
+```bash
+python pinn.py                       # trains, shows loss curves and plots
+python synthetic_data_generator.py   # lumped ODE curve, data/arc_synthetic_nmc_100.csv
 ```
 
----
+## What works and what doesn't yet
 
-## Applications
+- `pinn.py`: PDE, kinetics, boundary and initial conditions, plots. No comparison with a
+  reference yet, so I do not know how accurate it is.
+- `synthetic_data_generator.py`: lumped ODE ground truth (adiabatic, no convection).
+- `isc_heat_ramp()` in `pinn.py` is not in the loss yet.
+- `train_pinn_experiment.py` only reads the yaml and makes a results folder, training is
+  still a placeholder (use `pinn.py`).
+- `eval_pinn_on_arc.py` (MAE/RMSE vs a T(t) csv) and `load_experimental_data.py` (ARC csv
+  loader, onset and peak) work on csv files, see [docs/real_data.md](docs/real_data.md).
+  A 2D slab is not a whole-cell ARC measurement, so compare onset/peak only roughly.
 
-* Modeling thermal effects during internal short circuits (e.g., nail penetration)
-* Rapid thermal field estimation in battery cross-sections
-* PINN benchmarking for layered and anisotropic domains
-* Mesh-free, data-free PDE solving in battery systems
+## Contributing
 
----
-
-## Future Improvements
-
-* Add support for electrochemical heat generation terms
-* Include time-dependent or moving heat sources
-* Export trained model for deployment or integration with other solvers
-* Parameter sweep scripts for different ISC severity or geometries
+Issues and PRs welcome, especially from people with real cell data.
