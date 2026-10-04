@@ -7,6 +7,8 @@ import torch.nn as nn
 from torch.autograd import grad
 import matplotlib.pyplot as plt
 
+import kinetics
+
 
 # Physical and geometric parameters
 Lx, Ly       = 0.1, 0.02
@@ -22,21 +24,21 @@ rho_cp       = 2e6
 h_conv       = 50.0
 device       = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
-# Arrhenius reaction kinetics (exothermic decomposition stages)
-# Models four stages: cathode, electrolyte, SEI, runaway propagation
-R_gas = 8.314  # J/(mol·K)
+# kinetics (numbers are in kinetics.py, shared with the data generator)
+R_gas = kinetics.R_GAS
+E_act = torch.tensor(kinetics.E_ACT)          # activation energies [J/mol]
+k0_coef = torch.tensor(kinetics.K0)            # pre-exponential factors [1/s]
+H_vol = torch.tensor(kinetics.H_VOL)           # heat per unit mass fraction [J/m^3]
+initial_mass = torch.tensor(kinetics.Y0)       # initial mass fractions [-]
 
-# Activation energies [J/mol]; illustrative values, not fitted to a specific cell
-E_act = torch.tensor([150e3, 120e3, 100e3, 80e3])
-
-# Pre-exponential factors [W/m³] - scaled for realistic behavior
-A_coef = torch.tensor([1e14, 2e13, 1e13, 5e12])
-
-# Reaction orders (kinetic model type per stage)
-reaction_order = torch.tensor([0.0, 0.5, 0.0, 1.0])
-
-# Initial mass fractions available for each stage [0-1]
-initial_mass = torch.tensor([0.4, 0.5, 0.2, 0.1])
+# Time horizon and reference scales. Each loss term is divided by the natural
+# size of its quantity, so all terms are O(1) and need no hand-tuned weights.
+t_end    = 30.0                                # s, training covers t in [0, t_end]
+t_ramp   = 1.0                                 # s, time constant of the hot-edge ramp-up
+dT_ref   = T_surface - T0                      # K, temperature scale
+q_ref    = rho_cp * dT_ref / t_end             # W/m^3, volumetric heat scale
+flux_ref = h_conv * (T_surface - T_inf)        # W/m^2, boundary heat flux scale
+grad_ref = dT_ref / Ly                         # K/m, temperature gradient scale
 
 
 
@@ -55,14 +57,25 @@ class ThermalPINN(nn.Module):
                 nn.init.zeros_(m.bias)
 
     def forward(self, x, y, t):
-        inp = torch.cat([x, y, t], dim=1)
+        # Inputs are scaled to [0, 1] so the sigmoid layers see comparable ranges.
+        # Gradients are still taken with respect to the physical x, y, t.
+        inp = torch.cat([x / Lx, y / Ly, t / t_end], dim=1)
         raw_out = self.net(inp)
 
-        # Temperature: satisfies BC at x=0
-        T = T_surface + x * raw_out[:, 0:1]
+        # Temperature. Built so that both conditions hold exactly:
+        #   t = 0  ->  T = T0                      (initial condition)
+        #   x = 0  ->  T = T0 + dT_ref*w(t)        (hot edge, ramps to T_surface)
+        # w(t) rises from 0 to 1 within a few t_ramp, so the corner jump between the
+        # 298 K cell and the 500 K edge is spread over about a second instead of
+        # being a discontinuity the network cannot represent.
+        w = 1.0 - torch.exp(-t / t_ramp)
+        xn = x / Lx
+        T = T0 + w * dT_ref * ((1.0 - xn) + xn * raw_out[:, 0:1])
 
-        # Reaction state: 4 decomposition stages
-        y_state = torch.sigmoid(raw_out[:, 1:5])
+        # Reaction state (remaining mass fraction of the 4 stages). Starts exactly at
+        # the initial mass fraction, stays positive and can only deplete.
+        rate = torch.nn.functional.softplus(raw_out[:, 1:5])
+        y_state = initial_mass.to(x.device) * torch.exp(-(t / t_end) * rate)
 
         return T, y_state
 
@@ -81,21 +94,15 @@ def select_conductivity(x, y):
     kx[mask3], ky[mask3] = k_regions['separator']
     return kx, ky
 
+def reaction_rates(T, y_state):
+    """Reaction rate of each stage, r_i = k_i(T) * y_i [1/s]"""
+    k = k0_coef.to(device) * torch.exp(-E_act.to(device) / (R_gas * T))
+    return k * y_state
+
+
 def compute_exothermic_heat(T, y_state):
-    """Compute total exothermic heat from four decomposition stages."""
-    E = E_act.to(device)
-    A = A_coef.to(device)
-    m = reaction_order.to(device)
-
-    q_total = torch.zeros_like(T)
-    for i in range(4):
-        # Arrhenius exponential term
-        exp_term = torch.exp(-E[i] / (R_gas * T))
-        # Contribute heat from stage i (diminishes as y_i depletes)
-        q_i = A[i] * exp_term * (y_state[:, i:i+1] ** m[i])
-        q_total = q_total + q_i
-
-    return q_total
+    """Volumetric heat release q = sum_i H_i * r_i [W/m^3]. The same r_i also consumes y_i."""
+    return torch.sum(H_vol.to(device) * reaction_rates(T, y_state), dim=1, keepdim=True)
 
 
 # losses
@@ -104,91 +111,74 @@ def loss_pde(model, x, y, t):
     y.requires_grad_(True)
     t.requires_grad_(True)
 
-    T, y_state = model(x, y, t)  # Unpack temperature and reaction states
+    T, y_state = model(x, y, t)
     kx, ky = select_conductivity(x, y)
+    ones = torch.ones_like(T)
 
-    # Compute all thermal gradients
-    T_t = grad(T, t, grad_outputs=torch.ones_like(T), create_graph=True)[0]
-    T_x = grad(T, x, grad_outputs=torch.ones_like(T), create_graph=True)[0]
-    T_y = grad(T, y, grad_outputs=torch.ones_like(T), create_graph=True)[0]
+    T_t = grad(T, t, grad_outputs=ones, create_graph=True)[0]
+    T_x = grad(T, x, grad_outputs=ones, create_graph=True)[0]
+    T_y = grad(T, y, grad_outputs=ones, create_graph=True)[0]
 
-    # Exothermic heat from decomposition reactions
     q_exo = compute_exothermic_heat(T, y_state)
 
-    # Heat equation residual: ρ*cₚ*∂T/∂t = ∇·(k∇T) + q_exo
+    # Heat equation: rho*cp*dT/dt = div(k grad T) + q_exo
     res_thermal = rho_cp * T_t \
-                  - grad(kx * T_x, x, grad_outputs=torch.ones_like(T), create_graph=True)[0] \
-                  - grad(ky * T_y, y, grad_outputs=torch.ones_like(T), create_graph=True)[0] \
+                  - grad(kx * T_x, x, grad_outputs=ones, create_graph=True)[0] \
+                  - grad(ky * T_y, y, grad_outputs=ones, create_graph=True)[0] \
                   - q_exo
 
-    # Reaction kinetics: dy_i/dt = -k_i(T) * y_i where k_i = B_i * exp(-E_i/RT)
-    B_coef = torch.tensor([1e3, 5e2, 2e2, 1e2], device=device)  # Depletion rate constants
+    # Kinetics: dy_i/dt + r_i = 0
+    dy_dt = torch.cat(
+        [grad(y_state[:, i:i+1], t, grad_outputs=ones, create_graph=True)[0] for i in range(4)],
+        dim=1)
+    res_kinetics = dy_dt + reaction_rates(T, y_state)
 
-    res_kinetics = torch.zeros_like(y_state)
-    for i in range(4):
-        y_i = y_state[:, i:i+1]
-        y_i.requires_grad_(True)
-        dy_i_dt = grad(y_i, t, grad_outputs=torch.ones_like(y_i), create_graph=True)[0]
+    # Relative residuals: each is divided by its natural scale plus the local
+    # reaction magnitude. That keeps the loss O(1) even where the reaction terms
+    # are stiff (hot, fast-reacting regions), and the exact solution still has zero loss.
+    scale_thermal = q_ref + q_exo.detach().abs()
+    scale_kin = 1.0 / t_end + reaction_rates(T, y_state).detach()
+    loss_thermal = torch.mean((res_thermal / scale_thermal) ** 2)
+    loss_kin = torch.mean((res_kinetics / scale_kin) ** 2)
 
-        # Arrhenius depletion rate
-        E_i = E_act[i].to(device)
-        k_i = B_coef[i] * torch.exp(-E_i / (R_gas * T))
-        res_kinetics[:, i:i+1] = dy_i_dt + k_i * y_i
-
-    # Combined loss: thermal + kinetics
-    loss_thermal = torch.mean(res_thermal ** 2)
-    loss_kin = torch.mean(res_kinetics ** 2)
-
-    return loss_thermal + 1e-3 * loss_kin
+    return loss_thermal + loss_kin
 
 
 def loss_ic(model, x, y):
     t0 = torch.zeros_like(x)
     T_pred, y_pred = model(x, y, t0)
 
-    # Initial temperature condition
-    loss_T = torch.mean((T_pred - T0)**2)
-
-    # Initial reaction state condition
-    y_init = initial_mass.to(device)
-    loss_y = torch.mean((y_pred - y_init)**2)
+    loss_T = torch.mean(((T_pred - T0) / dT_ref) ** 2)
+    loss_y = torch.mean((y_pred - initial_mass.to(device)) ** 2)
 
     return loss_T + loss_y
 
 
 def loss_bc(model, x_bc, y_bc, t_bc):
-    # Ensure gradients are tracked
     x_bc = x_bc.clone().detach().requires_grad_()
     y_bc = y_bc.clone().detach().requires_grad_()
     t_bc = t_bc.clone().detach().requires_grad_()
 
-    # Left edge (x=0): Dirichlet BC enforced by network structure
-    # T = T_surface + x*NN → automatically satisfied
+    # Left edge (x=0): Dirichlet BC enforced by the network structure
 
-    # Right edge (x=Lx): convective heat loss
-    xR = Lx * torch.ones_like(y_bc)
-    xR = xR.clone().detach().requires_grad_()
-    TR, _ = model(xR, y_bc, t_bc)  # Unpack temperature
-    TR_x = torch.autograd.grad(TR, xR,
-              grad_outputs=torch.ones_like(TR), create_graph=True)[0]
+    # Right edge (x=Lx): convective heat loss, -k dT/dx = h (T - T_inf)
+    xR = (Lx * torch.ones_like(y_bc)).clone().detach().requires_grad_()
+    TR, _ = model(xR, y_bc, t_bc)
+    TR_x = grad(TR, xR, grad_outputs=torch.ones_like(TR), create_graph=True)[0]
     kxR, _ = select_conductivity(xR, y_bc)
-    bc_right = torch.mean((-kxR * TR_x - h_conv*(TR - T_inf))**2)
+    bc_right = torch.mean(((-kxR * TR_x - h_conv * (TR - T_inf)) / flux_ref) ** 2)
 
-    # Bottom edge (y=0): Neumann (insulated)
-    y0 = torch.zeros_like(x_bc)
-    y0 = y0.clone().detach().requires_grad_()
-    Tb, _ = model(x_bc, y0, t_bc)  # Unpack temperature
-    Tb_y = torch.autograd.grad(Tb, y0,
-              grad_outputs=torch.ones_like(Tb), create_graph=True)[0]
-    bc_bottom = torch.mean(Tb_y**2)
+    # Bottom edge (y=0): insulated
+    y0 = torch.zeros_like(x_bc).clone().detach().requires_grad_()
+    Tb, _ = model(x_bc, y0, t_bc)
+    Tb_y = grad(Tb, y0, grad_outputs=torch.ones_like(Tb), create_graph=True)[0]
+    bc_bottom = torch.mean((Tb_y / grad_ref) ** 2)
 
-    # Top edge (y=Ly): Neumann (insulated)
-    yT = Ly * torch.ones_like(x_bc)
-    yT = yT.clone().detach().requires_grad_()
-    Tt, _ = model(x_bc, yT, t_bc)  # Unpack temperature
-    Tt_y = torch.autograd.grad(Tt, yT,
-              grad_outputs=torch.ones_like(Tt), create_graph=True)[0]
-    bc_top = torch.mean(Tt_y**2)
+    # Top edge (y=Ly): insulated
+    yT = (Ly * torch.ones_like(x_bc)).clone().detach().requires_grad_()
+    Tt, _ = model(x_bc, yT, t_bc)
+    Tt_y = grad(Tt, yT, grad_outputs=torch.ones_like(Tt), create_graph=True)[0]
+    bc_top = torch.mean((Tt_y / grad_ref) ** 2)
 
     return bc_right + bc_bottom + bc_top
 
@@ -196,30 +186,34 @@ def loss_bc(model, x_bc, y_bc, t_bc):
 # training
 model = ThermalPINN([3, 60, 60, 60, 5]).to(device)
 opt = torch.optim.Adam(model.parameters(), lr=1e-3)
+# Decay the learning rate smoothly (1e-3 -> about 1e-5 over 10 000 epochs); the
+# stiff reaction terms make a constant step size jitter around the minimum.
+sched = torch.optim.lr_scheduler.ExponentialLR(opt, gamma=0.99954)
 loss_history, loss_pde_history, loss_ic_history, loss_bc_history = [], [], [], []
 
 for epoch in range(10000):
     Nf, Nb = 2000, 500
     x_f = torch.rand(Nf, 1) * Lx
     y_f = torch.rand(Nf, 1) * Ly
-    t_f = torch.rand(Nf, 1) * 1
+    t_f = torch.rand(Nf, 1) * t_end
     x_f, y_f, t_f = [v.to(device) for v in (x_f, y_f, t_f)]
 
     x_bc = torch.rand(Nb, 1) * Lx
     y_bc = torch.rand(Nb, 1) * Ly
-    t_bc = torch.rand(Nb, 1) * 1
+    t_bc = torch.rand(Nb, 1) * t_end
     x_bc, y_bc, t_bc = [v.to(device) for v in (x_bc, y_bc, t_bc)]
 
-    L_pde = loss_pde(model, x_f, y_f, t_f) / 1e13
+    L_pde = loss_pde(model, x_f, y_f, t_f)
     L_ic = loss_ic(model, torch.rand(Nb, 1).to(device) * Lx,
-                   torch.rand(Nb, 1).to(device) * Ly) / 1e5
-    L_bc = loss_bc(model, x_bc, y_bc, t_bc) / 1e8
+                   torch.rand(Nb, 1).to(device) * Ly)
+    L_bc = loss_bc(model, x_bc, y_bc, t_bc)
 
     loss = L_pde + L_ic + L_bc
 
     opt.zero_grad()
     loss.backward()
     opt.step()
+    sched.step()
 
     loss_history.append(loss.item())
     loss_pde_history.append(L_pde.item())
@@ -268,7 +262,7 @@ print("Training complete.")
 
 # %%
 # Evaluation time
-t_eval = 30
+t_eval = t_end
 
 # Grid resolution
 nx, ny = 1000, 500
