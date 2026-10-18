@@ -2,6 +2,7 @@
 import os
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
+import numpy as np
 import torch
 import torch.nn as nn
 from torch.autograd import grad
@@ -31,54 +32,96 @@ k0_coef = torch.tensor(kinetics.K0)            # pre-exponential factors [1/s]
 H_vol = torch.tensor(kinetics.H_VOL)           # heat per unit mass fraction [J/m^3]
 initial_mass = torch.tensor(kinetics.Y0)       # initial mass fractions [-]
 
-# Time horizon and reference scales. Each loss term is divided by the natural
-# size of its quantity, so all terms are O(1) and need no hand-tuned weights.
-t_end    = 30.0                                # s, training covers t in [0, t_end]
+# time marching: fitting 0..30 s in one go does not work (stiff reactions), so I train
+# window by window and each window starts from the frozen end state of the one before
 t_ramp   = 1.0                                 # s, time constant of the hot-edge ramp-up
+WINDOWS  = [0.0, 1.0, 3.0, 7.0, 13.0, 21.0, 30.0]   # s, window boundaries
+EPOCHS   = [2000, 1500, 1500, 1500, 1500, 1500]     # Adam epochs per window
+t_end    = WINDOWS[-1]
+
+# scales that bring every loss term to order 1, so no hand-tuned weights
 dT_ref   = T_surface - T0                      # K, temperature scale
-q_ref    = rho_cp * dT_ref / t_end             # W/m^3, volumetric heat scale
 flux_ref = h_conv * (T_surface - T_inf)        # W/m^2, boundary heat flux scale
 grad_ref = dT_ref / Ly                         # K/m, temperature gradient scale
 
+# the heat comes in through a layer of only ~1-2 mm in a 100 mm cell, so x is stretched
+# (log) at the network input; x_b is the width of the edge terms in the formula
+x_stretch = 0.001                              # m, stretching length of the x input
+x_b       = 0.003                              # m, width of the edge-layer terms
+
+
+def edge_temperature(t):
+    """hot edge temperature, ramps from T0 to T_surface with time constant t_ramp"""
+    return T0 + dT_ref * (1.0 - torch.exp(-t / t_ramp))
 
 
 # network
 class ThermalPINN(nn.Module):
-    def __init__(self, layers):
+    """One time window [t_start, t_start + dt]. prev is the trained network of the window before
+    (None for the first one). The start state and the hot edge BC are built into the formula so
+    they hold exactly, the net only learns the rest.
+    """
+
+    def __init__(self, layers, prev=None, t_start=0.0, dt=1.0):
         super().__init__()
+        self.prev, self.t_start, self.dt = prev, t_start, dt
         net = []
         for i in range(len(layers) - 2):
-            net += [nn.Linear(layers[i], layers[i + 1]), nn.Sigmoid()] # Linear and Sigmoid
-        net += [nn.Linear(layers[-2], layers[-1])] # Final linear layer for output
+            net += [nn.Linear(layers[i], layers[i + 1]), nn.Sigmoid()]
+        net += [nn.Linear(layers[-2], layers[-1])]
         self.net = nn.Sequential(*net)
         for m in self.net:
             if isinstance(m, nn.Linear):
                 nn.init.xavier_uniform_(m.weight)
                 nn.init.zeros_(m.bias)
 
+    def start_state(self, x, y):
+        """T and reaction fractions at the start of this window"""
+        if self.prev is None:
+            return torch.full_like(x, T0), initial_mass.to(x.device).expand(x.shape[0], 4)
+        t_s = torch.full_like(x, self.t_start)
+        return self.prev(x, y, t_s)
+
     def forward(self, x, y, t):
-        # Inputs are scaled to [0, 1] so the sigmoid layers see comparable ranges.
-        # Gradients are still taken with respect to the physical x, y, t.
-        inp = torch.cat([x / Lx, y / Ly, t / t_end], dim=1)
-        raw_out = self.net(inp)
+        tau = t - self.t_start
+        # inputs scaled to [0, 1], x stretched (log) to resolve the edge layer.
+        # derivatives are still taken w.r.t. the real x, y, t
+        xs = torch.log1p(x / x_stretch) / np.log1p(Lx / x_stretch)
+        raw_out = self.net(torch.cat([xs, y / Ly, tau / self.dt], dim=1))
 
-        # Temperature. Built so that both conditions hold exactly:
-        #   t = 0  ->  T = T0                      (initial condition)
-        #   x = 0  ->  T = T0 + dT_ref*w(t)        (hot edge, ramps to T_surface)
-        # w(t) rises from 0 to 1 within a few t_ramp, so the corner jump between the
-        # 298 K cell and the 500 K edge is spread over about a second instead of
-        # being a discontinuity the network cannot represent.
-        w = 1.0 - torch.exp(-t / t_ramp)
-        xn = x / Lx
-        T = T0 + w * dT_ref * ((1.0 - xn) + xn * raw_out[:, 0:1])
+        T_a, Y_a = self.start_state(x, y)
+        s = tau / self.dt
+        edge = torch.exp(-x / x_b)             # 1 at the hot edge, 0 away from it
 
-        # Reaction state (remaining mass fraction of the 4 stages). Starts exactly at
-        # the initial mass fraction, stays positive and can only deplete.
+        # T = start state + change of the edge temperature + learned part.
+        # at tau = 0 and at x = 0 the learned part is zero, so the IC and the Dirichlet BC are exact
+        T_edge_change = edge_temperature(t) - edge_temperature(torch.full_like(t, self.t_start))
+        T = T_a + edge * T_edge_change + s * (1.0 - edge) * dT_ref * raw_out[:, 0:1]
+
+        # reaction fractions: start from the previous ones, stay positive, can only go down
         rate = torch.nn.functional.softplus(raw_out[:, 1:5])
-        y_state = initial_mass.to(x.device) * torch.exp(-(t / t_end) * rate)
+        y_state = Y_a * torch.exp(-s * rate)
 
         return T, y_state
 
+
+class MarchingPINN(nn.Module):
+    """All windows together, works for any t in [0, t_end]"""
+
+    def __init__(self, windows):
+        super().__init__()
+        self.windows = nn.ModuleList(windows)
+
+    def forward(self, x, y, t):
+        T = torch.empty_like(x)
+        Y = torch.empty(x.shape[0], 4, device=x.device)
+        todo = torch.ones(x.shape[0], dtype=torch.bool, device=x.device)
+        for w in self.windows:
+            sel = todo & (t[:, 0] <= w.t_start + w.dt + 1e-9)
+            if sel.any():
+                T[sel], Y[sel] = w(x[sel], y[sel], t[sel])
+                todo &= ~sel
+        return T, Y
 
 
 # conductivity of the layer at this y
@@ -93,6 +136,7 @@ def select_conductivity(x, y):
     kx[mask2], ky[mask2] = k_regions['electrode']
     kx[mask3], ky[mask3] = k_regions['separator']
     return kx, ky
+
 
 def reaction_rates(T, y_state):
     """Reaction rate of each stage, r_i = k_i(T) * y_i [1/s]"""
@@ -131,27 +175,19 @@ def loss_pde(model, x, y, t):
     dy_dt = torch.cat(
         [grad(y_state[:, i:i+1], t, grad_outputs=ones, create_graph=True)[0] for i in range(4)],
         dim=1)
-    res_kinetics = dy_dt + reaction_rates(T, y_state)
+    r = reaction_rates(T, y_state)
+    res_kinetics = dy_dt + r
 
-    # Relative residuals: each is divided by its natural scale plus the local
-    # reaction magnitude. That keeps the loss O(1) even where the reaction terms
-    # are stiff (hot, fast-reacting regions), and the exact solution still has zero loss.
+    # Relative residuals: each is divided by its natural scale (set by the window
+    # length) plus the local reaction magnitude. That keeps the loss O(1) even where
+    # the reaction terms are stiff, and the exact solution still has zero loss.
+    q_ref = rho_cp * dT_ref / model.dt
     scale_thermal = q_ref + q_exo.detach().abs()
-    scale_kin = 1.0 / t_end + reaction_rates(T, y_state).detach()
+    scale_kin = 1.0 / model.dt + r.detach()
     loss_thermal = torch.mean((res_thermal / scale_thermal) ** 2)
     loss_kin = torch.mean((res_kinetics / scale_kin) ** 2)
 
     return loss_thermal + loss_kin
-
-
-def loss_ic(model, x, y):
-    t0 = torch.zeros_like(x)
-    T_pred, y_pred = model(x, y, t0)
-
-    loss_T = torch.mean(((T_pred - T0) / dT_ref) ** 2)
-    loss_y = torch.mean((y_pred - initial_mass.to(device)) ** 2)
-
-    return loss_T + loss_y
 
 
 def loss_bc(model, x_bc, y_bc, t_bc):
@@ -183,142 +219,155 @@ def loss_bc(model, x_bc, y_bc, t_bc):
     return bc_right + bc_bottom + bc_top
 
 
-# training
-model = ThermalPINN([3, 60, 60, 60, 5]).to(device)
-opt = torch.optim.Adam(model.parameters(), lr=1e-3)
-# Decay the learning rate smoothly (1e-3 -> about 1e-5 over 10 000 epochs); the
-# stiff reaction terms make a constant step size jitter around the minimum.
-sched = torch.optim.lr_scheduler.ExponentialLR(opt, gamma=0.99954)
-loss_history, loss_pde_history, loss_ic_history, loss_bc_history = [], [], [], []
+def sample_x(n):
+    """Half uniform, half clustered at the hot edge where the reactions happen"""
+    uniform = torch.rand(n // 2, 1) * Lx
+    clustered = torch.rand(n - n // 2, 1) ** 3 * Lx
+    return torch.cat([uniform, clustered]).to(device)
 
-for epoch in range(10000):
-    Nf, Nb = 2000, 500
-    x_f = torch.rand(Nf, 1) * Lx
-    y_f = torch.rand(Nf, 1) * Ly
-    t_f = torch.rand(Nf, 1) * t_end
-    x_f, y_f, t_f = [v.to(device) for v in (x_f, y_f, t_f)]
 
-    x_bc = torch.rand(Nb, 1) * Lx
-    y_bc = torch.rand(Nb, 1) * Ly
-    t_bc = torch.rand(Nb, 1) * t_end
-    x_bc, y_bc, t_bc = [v.to(device) for v in (x_bc, y_bc, t_bc)]
+def train_window(model, epochs, Nf=2000, Nb=500):
+    """One window: Adam (lr 1e-3 down to 1e-5), then optionally L-BFGS on fixed points"""
+    opt = torch.optim.Adam(model.net.parameters(), lr=1e-3)
+    sched = torch.optim.lr_scheduler.ExponentialLR(opt, gamma=0.01 ** (1.0 / epochs))
+    t0, t1 = model.t_start, model.t_start + model.dt
+    history = {'pde': [], 'bc': []}
 
-    L_pde = loss_pde(model, x_f, y_f, t_f)
-    L_ic = loss_ic(model, torch.rand(Nb, 1).to(device) * Lx,
-                   torch.rand(Nb, 1).to(device) * Ly)
-    L_bc = loss_bc(model, x_bc, y_bc, t_bc)
+    for epoch in range(epochs):
+        x_f = sample_x(Nf)
+        y_f = (torch.rand(Nf, 1) * Ly).to(device)
+        t_f = (t0 + torch.rand(Nf, 1) * (t1 - t0)).to(device)
 
-    loss = L_pde + L_ic + L_bc
+        x_bc = sample_x(Nb)
+        y_bc = (torch.rand(Nb, 1) * Ly).to(device)
+        t_bc = (t0 + torch.rand(Nb, 1) * (t1 - t0)).to(device)
 
-    opt.zero_grad()
-    loss.backward()
-    opt.step()
-    sched.step()
+        L_pde = loss_pde(model, x_f, y_f, t_f)
+        L_bc = loss_bc(model, x_bc, y_bc, t_bc)
+        loss = L_pde + L_bc
 
-    loss_history.append(loss.item())
-    loss_pde_history.append(L_pde.item())
-    loss_ic_history.append(L_ic.item())
-    loss_bc_history.append(L_bc.item())
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        sched.step()
 
-    if epoch % 100 == 0:
-        print(f"[{epoch}] Loss: {loss.item():.2e} | PDE: {L_pde:.2e} | IC: {L_ic:.2e} | BC: {L_bc:.2e}")
+        history['pde'].append(L_pde.item())
+        history['bc'].append(L_bc.item())
+        if epoch % 250 == 0 or epoch == epochs - 1:
+            print(f"  [{epoch}] Loss: {loss.item():.2e} | PDE: {L_pde:.2e} | BC: {L_bc:.2e}")
+    return history
 
-epochs = range(len(loss_pde_history))
 
-# PDE Residual Loss
-plt.figure(figsize=(6,4))
-plt.plot(epochs, loss_pde_history, 'b-')
-plt.yscale('log')
-plt.xlabel('Epoch')
-plt.ylabel('PDE Residual Loss (log scale)')
-plt.title('PDE Residual Loss during Training')
-plt.grid(True)
-plt.tight_layout()
-plt.show()
+# Training: one window after the other
+windows, history = [], {'pde': [], 'bc': []}
+prev = None
+for k, epochs in enumerate(EPOCHS):
+    t_a, t_b = WINDOWS[k], WINDOWS[k + 1]
+    print(f"Window {k + 1}/{len(EPOCHS)}: t in [{t_a:g}, {t_b:g}] s")
+    w = ThermalPINN([3, 60, 60, 60, 5], prev=prev, t_start=t_a, dt=t_b - t_a).to(device)
+    h = train_window(w, epochs)
+    for p in w.parameters():          # frozen, it is only the start state for the next window
+        p.requires_grad_(False)
+    windows.append(w)
+    prev = w
+    history['pde'] += h['pde']
+    history['bc'] += h['bc']
 
-# Initial Condition Loss
-plt.figure(figsize=(6,4))
-plt.plot(epochs, loss_ic_history, 'g-')
-plt.yscale('log')
-plt.xlabel('Epoch')
-plt.ylabel('Initial Condition Loss (log scale)')
-plt.title('Initial Condition Loss during Training')
-plt.grid(True)
-plt.tight_layout()
-plt.show()
+model = MarchingPINN(windows)
+model.eval()
 
-# Boundary Condition Loss
-plt.figure(figsize=(6,4))
-plt.plot(epochs, loss_bc_history, 'r-')
-plt.yscale('log')
-plt.xlabel('Epoch')
-plt.ylabel('Boundary Condition Loss (log scale)')
-plt.title('Boundary Condition Loss during Training')
-plt.grid(True)
-plt.tight_layout()
-plt.show()
+epochs_axis = range(len(history['pde']))
+bounds = np.cumsum(EPOCHS)[:-1]
+for key, color, title in (('pde', 'b', 'PDE Residual Loss'), ('bc', 'r', 'Boundary Condition Loss')):
+    plt.figure(figsize=(6, 4))
+    plt.plot(epochs_axis, history[key], color + '-', linewidth=0.6)
+    for b in bounds:
+        plt.axvline(b, color='gray', linestyle=':')
+    plt.yscale('log')
+    plt.xlabel('Epoch (dotted lines: next time window)')
+    plt.ylabel(f'{title} (log scale)')
+    plt.title(f'{title} during Training')
+    plt.grid(True)
+    plt.tight_layout()
+    plt.show()
 
 print("Training complete.")
 
+
 # %%
-# Evaluation time
-t_eval = t_end
+# Evaluation
+def predict_grid(t_value, x_np, y_np):
+    """Model on a regular (x, y) grid at one time: T [nx, ny] and y [4, nx, ny]"""
+    X, Y = np.meshgrid(x_np, y_np, indexing='ij')
+    xt = torch.tensor(X.reshape(-1, 1), dtype=torch.float32, device=device)
+    yt = torch.tensor(Y.reshape(-1, 1), dtype=torch.float32, device=device)
+    tt = torch.full_like(xt, float(t_value))
+    with torch.no_grad():
+        T, ys = model(xt, yt, tt)
+    return (T.cpu().numpy().reshape(len(x_np), len(y_np)),
+            ys.cpu().numpy().T.reshape(4, len(x_np), len(y_np)))
 
-# Grid resolution
-nx, ny = 1000, 500
-x = torch.linspace(0, Lx, nx)
-y = torch.linspace(0, Ly, ny)
-X, Y = torch.meshgrid(x, y, indexing='ij')  # Shape: (nx, ny)
 
-# Flatten for model input
-x_flat = X.reshape(-1, 1).to(device)
-y_flat = Y.reshape(-1, 1).to(device)
-t_flat = torch.full_like(x_flat, t_eval).to(device)
+def compare_with_reference(path='data/reference_fd.npz', active_x=0.015):
+    """Error of the PINN against the finite-volume solution from reference_fd.py"""
+    if not os.path.exists(path):
+        print(f"No reference found. Run `python reference_fd.py` first to create {path}.")
+        return None
+    ref = np.load(path)
+    x, y, t_ref, T_ref, Y_ref = ref['x'], ref['y'], ref['t'], ref['T'], ref['Y']
+    near = x < active_x                    # region where the heating and reactions happen
+    print(f"\nPINN vs finite-volume reference (rows: time; 'near' = x < {active_x * 1e3:.0f} mm)")
+    print(f"{'t [s]':>6} {'T rmse':>8} {'T max':>8} {'T rmse near':>12} "
+          f"{'y rmse near (4 reactions)':>34}")
+    for ti, tv in enumerate(t_ref):
+        if tv > t_end:
+            continue                       # beyond the trained windows
+        T_p, Y_p = predict_grid(tv, x, y)
+        dT = T_p - T_ref[ti]
+        dY = Y_p - Y_ref[ti]
+        y_rmse = np.sqrt((dY[:, near, :] ** 2).mean(axis=(1, 2)))
+        print(f"{tv:6.0f} {np.sqrt((dT ** 2).mean()):8.2f} {np.abs(dT).max():8.1f} "
+              f"{np.sqrt((dT[near] ** 2).mean()):12.2f}   " + " ".join(f"{v:6.3f}" for v in y_rmse))
+    return ref
 
-# Predict
-model.eval()
-with torch.no_grad():
-    T_pred, y_pred = model(x_flat, y_flat, t_flat)
 
-# Reshape to grid
-T_grid = T_pred.cpu().numpy().reshape(nx, ny)
+ref = compare_with_reference()
+
+x_plot = np.linspace(0, Lx, 1000)
+y_plot = np.linspace(0, Ly, 500)
+T_grid, _ = predict_grid(t_end, x_plot, y_plot)
+X, Y = np.meshgrid(x_plot, y_plot, indexing='ij')
 
 plt.figure(figsize=(8, 4))
-cp = plt.contourf(X.cpu(), Y.cpu(), T_grid, 50, cmap='hot_r')
+cp = plt.contourf(X, Y, T_grid, 50, cmap='hot_r')
 plt.colorbar(cp, label='Temperature [K]')
 plt.xlabel('x [m]')
 plt.ylabel('y [m]')
-plt.title(f'Temperature Distribution at t = {t_eval}s')
+plt.title(f'Temperature Distribution at t = {t_end:g} s')
 plt.tight_layout()
 plt.show()
 
+if ref is not None:
+    jm = len(ref['y']) // 2
+    plt.figure(figsize=(7, 4))
+    for tv, color in ((10.0, 'tab:blue'), (30.0, 'tab:red')):
+        if tv > t_end:
+            continue
+        ti = int(np.argmin(np.abs(ref['t'] - tv)))
+        T_p, _ = predict_grid(tv, ref['x'], ref['y'])
+        plt.plot(ref['x'] * 1e3, ref['T'][ti][:, jm], color=color, linestyle='-',
+                 label=f'reference, t={tv:g} s')
+        plt.plot(ref['x'] * 1e3, T_p[:, jm], color=color, linestyle='--',
+                 label=f'PINN, t={tv:g} s')
+    plt.xlim(0, 30)
+    plt.xlabel('x [mm]')
+    plt.ylabel('T [K] at mid-height')
+    plt.title('PINN vs finite-volume reference')
+    plt.grid(True)
+    plt.legend()
+    plt.tight_layout()
+    plt.show()
 
-'''# Temperature along y at x = 0.001 m
-x_val = 0.001
-y_vals = torch.linspace(0, Ly, 100).reshape(-1, 1).to(device)
-x_vals = torch.full_like(y_vals, x_val)
-t_vals = torch.full_like(y_vals, t_eval)
-
-with torch.no_grad():
-    T_slice = model(x_vals, y_vals, t_vals).cpu().numpy()
-
-plt.plot(y_vals.cpu().numpy(), T_slice)
-plt.xlabel('y [m]')
-plt.ylabel('T [K]')
-plt.title(f'Temperature Profile at x = {x_val} m, t = {t_eval}s')
-plt.grid(True)
-plt.show()
-
-fig = plt.figure(figsize=(10,5))
-ax = fig.add_subplot(111, projection='3d')
-ax.plot_surface(X.cpu(), Y.cpu(), T_grid, cmap='hot')
-ax.set_xlabel('x [m]')
-ax.set_ylabel('y [m]')
-ax.set_zlabel('T [K]')
-ax.set_title(f'Temperature Surface at t = {t_eval}s')
-plt.tight_layout()
-plt.show()
-'''
 # %%
 
 

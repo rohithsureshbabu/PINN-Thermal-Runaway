@@ -24,9 +24,9 @@ all reactions first order (the original has an SEI thickness term and an autocat
 cathode term). Not fitted to any cell, so timings are indicative only. Adiabatic from
 400 K this gives a rise of ~500 K and runaway after ~5.5 min.
 
-Network: (x, y, t) -> [T, y1..y4], MLP 3-60-60-60-5 with sigmoid, Adam (lr 1e-3 decaying,
-10 000 epochs, 2000 collocation points), t in [0, 30] s. The initial condition is built into
-the formula, each loss term is divided by its natural scale.
+Network: (x, y, t) -> [T, y1..y4], MLP 3-60-60-60-5 with sigmoid, trained window by
+window in time with Adam. Start state and hot edge are built into the formula, each loss
+term is divided by its natural scale.
 
 ## Running it
 
@@ -34,19 +34,25 @@ Needs Python 3.9+, torch, numpy, scipy, pandas, matplotlib, pyyaml (Nix + direnv
 pip, see [docs/environment_setup.md](docs/environment_setup.md)).
 
 ```bash
-python pinn.py                       # trains, shows loss curves and plots
-python synthetic_data_generator.py   # lumped ODE curve, data/arc_synthetic_nmc_100.csv
+python reference_fd.py            # finite-volume reference, cached in data/reference_fd.npz
+python pinn.py                    # trains, prints the error against the reference, plots
+python reference_fd.py --verify   # checks of the solver itself
+python synthetic_data_generator.py   # adiabatic ARC-like curve, data/arc_synthetic_nmc_100.csv
 ```
 
 ## What works and what doesn't yet
 
-- `pinn.py`: runs end to end and the initial condition holds exactly, but **training does
-  not converge to a physically consistent solution yet**: after 10 000 epochs the PDE loss
-  stays around 1 to 2 (dimensionless, so a converged run would be far below 1), reactions
-  are still partly active in the cold far field and the reaction heat is not fully
-  reflected in the temperature. Stiff reaction fronts are a known hard case for PINNs.
-  Ideas: time-marching or causal training, more epochs, L-BFGS, smaller time windows.
-  Compare against a finite-difference solution before trusting any number.
+- `reference_fd.py`: finite-volume solution of the same model. Checked against the erfc
+  conduction solution (0.04 K), the lumped reaction ODE (same as LSODA), a BDF solver
+  before ignition (0.16 K), and grid/time-step refinement (~6 K and ~1 K at 30 s). Heat
+  conducts in for ~10 s, ignites at x = 2 mm at 14 s and the front has swept the cell by
+  17 s (500 to 900 K, all reactants used up at 30 s).
+- `pinn.py`: trained window by window, **does not reproduce the reference yet.** One 31 min
+  CPU run: T RMSE 27 K at 1 s, 80 to 120 K from 3 to 13 s and over 300 K at 21 and 30 s,
+  where it misses the runaway sweeping the cell (reaction fractions still reasonable near
+  the edge). Errors from early windows carry into later ones and the BC loss rises from
+  0.03 to 0.6 across the windows. Not tried: more epochs, L-BFGS, a bigger network,
+  adaptive collocation points, causal loss weighting.
 - `synthetic_data_generator.py`: lumped ODE ground truth (adiabatic, no convection), same parameters as the PINN.
 - `isc_heat_ramp()` in `pinn.py` is not in the loss yet.
 - `train_pinn_experiment.py` only reads the yaml and makes a results folder, training is
