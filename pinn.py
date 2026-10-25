@@ -36,7 +36,9 @@ initial_mass = torch.tensor(kinetics.Y0)       # initial mass fractions [-]
 # window by window and each window starts from the frozen end state of the one before
 t_ramp   = 1.0                                 # s, time constant of the hot-edge ramp-up
 WINDOWS  = [0.0, 1.0, 3.0, 7.0, 13.0, 21.0, 30.0]   # s, window boundaries
-EPOCHS   = [2000, 1500, 1500, 1500, 1500, 1500]     # Adam epochs per window
+EPOCHS   = [1500, 1000, 1000, 1000, 1000, 1000]     # Adam epochs per window
+LAYERS   = [3, 60, 60, 60, 5]                       # network: inputs, hidden layers, outputs
+LBFGS_ITERS = 500                                   # L-BFGS iterations after Adam, per window
 t_end    = WINDOWS[-1]
 
 # scales that bring every loss term to order 1, so no hand-tuned weights
@@ -140,7 +142,10 @@ def select_conductivity(x, y):
 
 def reaction_rates(T, y_state):
     """Reaction rate of each stage, r_i = k_i(T) * y_i [1/s]"""
-    k = k0_coef.to(device) * torch.exp(-E_act.to(device) / (R_gas * T))
+    # clamp T so exp(-E/RT) cannot blow up when L-BFGS tries a crazy step
+    # (nothing physical is outside 250-1300 K, the adiabatic limit is ~1000 K)
+    T_phys = torch.clamp(T, 250.0, 1300.0)
+    k = k0_coef.to(device) * torch.exp(-E_act.to(device) / (R_gas * T_phys))
     return k * y_state
 
 
@@ -149,8 +154,21 @@ def compute_exothermic_heat(T, y_state):
     return torch.sum(H_vol.to(device) * reaction_rates(T, y_state), dim=1, keepdim=True)
 
 
+def pde_scales(model, x, y, t):
+    """Size of the heat and kinetics residuals at these points (no gradient).
+
+    Used as fixed divisors in the L-BFGS stage. With scales that move with the parameters the
+    gradient is not the gradient of the loss any more and the line search stalls.
+    """
+    with torch.no_grad():
+        T, y_state = model(x, y, t)
+        r = reaction_rates(T, y_state)
+        q_exo = torch.sum(H_vol.to(device) * r, dim=1, keepdim=True)
+    return rho_cp * dT_ref / model.dt + q_exo.abs(), 1.0 / model.dt + r
+
+
 # losses
-def loss_pde(model, x, y, t):
+def loss_pde(model, x, y, t, scales=None):
     x.requires_grad_(True)
     y.requires_grad_(True)
     t.requires_grad_(True)
@@ -178,12 +196,12 @@ def loss_pde(model, x, y, t):
     r = reaction_rates(T, y_state)
     res_kinetics = dy_dt + r
 
-    # Relative residuals: each is divided by its natural scale (set by the window
-    # length) plus the local reaction magnitude. That keeps the loss O(1) even where
-    # the reaction terms are stiff, and the exact solution still has zero loss.
-    q_ref = rho_cp * dT_ref / model.dt
-    scale_thermal = q_ref + q_exo.detach().abs()
-    scale_kin = 1.0 / model.dt + r.detach()
+    # relative residuals: divide by a natural scale (window length) plus the local reaction
+    # size, so the loss stays order 1 where the reactions are stiff. The scales follow the
+    # prediction (no gradient through them) unless `scales` from pde_scales() is given.
+    if scales is None:
+        scales = (rho_cp * dT_ref / model.dt + q_exo.detach().abs(), 1.0 / model.dt + r.detach())
+    scale_thermal, scale_kin = scales
     loss_thermal = torch.mean((res_thermal / scale_thermal) ** 2)
     loss_kin = torch.mean((res_kinetics / scale_kin) ** 2)
 
@@ -226,21 +244,21 @@ def sample_x(n):
     return torch.cat([uniform, clustered]).to(device)
 
 
-def train_window(model, epochs, Nf=2000, Nb=500):
+def train_window(model, epochs, Nf=2000, Nb=500, lbfgs_iters=0):
     """One window: Adam (lr 1e-3 down to 1e-5), then optionally L-BFGS on fixed points"""
     opt = torch.optim.Adam(model.net.parameters(), lr=1e-3)
     sched = torch.optim.lr_scheduler.ExponentialLR(opt, gamma=0.01 ** (1.0 / epochs))
     t0, t1 = model.t_start, model.t_start + model.dt
     history = {'pde': [], 'bc': []}
 
-    for epoch in range(epochs):
-        x_f = sample_x(Nf)
-        y_f = (torch.rand(Nf, 1) * Ly).to(device)
-        t_f = (t0 + torch.rand(Nf, 1) * (t1 - t0)).to(device)
+    def batch(nf, nb):
+        return (sample_x(nf), (torch.rand(nf, 1) * Ly).to(device),
+                (t0 + torch.rand(nf, 1) * (t1 - t0)).to(device),
+                sample_x(nb), (torch.rand(nb, 1) * Ly).to(device),
+                (t0 + torch.rand(nb, 1) * (t1 - t0)).to(device))
 
-        x_bc = sample_x(Nb)
-        y_bc = (torch.rand(Nb, 1) * Ly).to(device)
-        t_bc = (t0 + torch.rand(Nb, 1) * (t1 - t0)).to(device)
+    for epoch in range(epochs):
+        x_f, y_f, t_f, x_bc, y_bc, t_bc = batch(Nf, Nb)
 
         L_pde = loss_pde(model, x_f, y_f, t_f)
         L_bc = loss_bc(model, x_bc, y_bc, t_bc)
@@ -255,6 +273,40 @@ def train_window(model, epochs, Nf=2000, Nb=500):
         history['bc'].append(L_bc.item())
         if epoch % 250 == 0 or epoch == epochs - 1:
             print(f"  [{epoch}] Loss: {loss.item():.2e} | PDE: {L_pde:.2e} | BC: {L_bc:.2e}")
+
+    if lbfgs_iters > 0:
+        x_f, y_f, t_f, x_bc, y_bc, t_bc = batch(2 * Nf, 2 * Nb)
+        rounds = 2          # scales are refreshed between the rounds
+        for rnd in range(rounds):
+            scales = pde_scales(model, x_f, y_f, t_f)
+            lbfgs = torch.optim.LBFGS(model.net.parameters(), lr=1.0,
+                                      max_iter=lbfgs_iters // rounds, history_size=50,
+                                      line_search_fn='strong_wolfe',
+                                      tolerance_grad=1e-10, tolerance_change=1e-14)
+
+            def closure():
+                lbfgs.zero_grad()
+                total = (loss_pde(model, x_f, y_f, t_f, scales=scales)
+                         + loss_bc(model, x_bc, y_bc, t_bc))
+                total.backward()
+                return total
+
+            snapshot = {name: v.clone() for name, v in model.net.state_dict().items()}
+            before = closure().item()
+            try:
+                lbfgs.step(closure)
+                after = closure().item()
+            except RuntimeError:
+                after = float('nan')
+            # the line search sometimes jumps somewhere unphysical (NaN or a worse loss),
+            # then just go back to the weights from before this round
+            if not np.isfinite(after) or after > before:
+                model.net.load_state_dict(snapshot)
+                print(f"  L-BFGS round {rnd + 1}/{rounds}: rejected "
+                      f"({before:.2e} -> {after:.2e}), weights restored")
+                break
+            print(f"  L-BFGS round {rnd + 1}/{rounds} ({lbfgs_iters // rounds} it, fixed scales): "
+                  f"{before:.2e} -> {after:.2e}")
     return history
 
 
@@ -264,8 +316,8 @@ prev = None
 for k, epochs in enumerate(EPOCHS):
     t_a, t_b = WINDOWS[k], WINDOWS[k + 1]
     print(f"Window {k + 1}/{len(EPOCHS)}: t in [{t_a:g}, {t_b:g}] s")
-    w = ThermalPINN([3, 60, 60, 60, 5], prev=prev, t_start=t_a, dt=t_b - t_a).to(device)
-    h = train_window(w, epochs)
+    w = ThermalPINN(LAYERS, prev=prev, t_start=t_a, dt=t_b - t_a).to(device)
+    h = train_window(w, epochs, lbfgs_iters=LBFGS_ITERS)
     for p in w.parameters():          # frozen, it is only the start state for the next window
         p.requires_grad_(False)
     windows.append(w)
