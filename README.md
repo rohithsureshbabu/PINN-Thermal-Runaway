@@ -24,9 +24,9 @@ all reactions first order (the original has an SEI thickness term and an autocat
 cathode term). Not fitted to any cell, so timings are indicative only. Adiabatic from
 400 K this gives a rise of ~500 K and runaway after ~5.5 min.
 
-Network: (x, y, t) -> [T, y1..y4], MLP 3-60-60-60-5 with sigmoid, trained window by
-window in time (Adam, then L-BFGS). Start state and hot edge are built into the formula,
-each loss term is divided by its natural scale.
+Network: (x, y, t) -> [T, y1..y4], MLP 3-60-60-60-5 with sigmoid, trained in time
+windows (Adam, then L-BFGS, causal weighting). Start state and the hot edge are built
+into the formula, each loss term is divided by its natural scale.
 
 ## Running it
 
@@ -47,13 +47,12 @@ python synthetic_data_generator.py   # adiabatic ARC-like curve, data/arc_synthe
   before ignition (0.16 K), and grid/time-step refinement (~6 K and ~1 K at 30 s). Heat
   conducts in for ~10 s, ignites at x = 2 mm at 14 s and the front has swept the cell by
   17 s (500 to 900 K, all reactants used up at 30 s).
-- `pinn.py`: windows with Adam, then L-BFGS with frozen residual scales. One 20 min CPU
-  run: whole-cell T RMSE 6 K at 1 s, 11 K at 3 s, 20 K at 7 s, 25 K at 10 s, 30 K at 13 s
-  (max error 60 to 115 K, mostly in the hot-edge layer). **It does not capture the runaway
-  yet:** over 400 K error at 21 and 30 s. It is still ~30 K behind the reference at 13 s,
-  ignition is very sensitive to that, and the unburnt state also has a small loss. Not
-  tried: more epochs, a wider network, adaptive collocation points, causal weighting,
-  shorter windows around the runaway.
+- `pinn.py`: **does not capture the runaway.** One 30 min CPU run: whole-cell T RMSE of
+  6 K at 1 s, 11 K at 3 s, 17 K at 7 s, 21 K at 10 s, 26 K at 13 s, then 91 K at 14 s and
+  ~450 K from 17 s. At 13 s the PINN is 50-60 K too cold near the edge (417 K vs 471 K at
+  x = 2 mm), so it never ignites and settles into a nearly static state. Shorter windows
+  and causal weighting did not fix this. Not tried: much more training, a bigger network,
+  or learning only a correction to a cheap conduction solution.
 - `synthetic_data_generator.py`: lumped ODE ground truth (adiabatic, no convection), same parameters as the PINN.
 - `isc_heat_ramp()` in `pinn.py` is not in the loss yet.
 - `train_pinn_experiment.py` only reads the yaml and makes a results folder, training is

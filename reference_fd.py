@@ -129,7 +129,10 @@ def react(T, Y, h):
     return T_new, Y / (1.0 + kh)
 
 
-def solve(nx=200, ny=40, t_eval=(0, 1, 3, 7, 10, 13, 21, 30), dt=0.005, reactions=True,
+REFERENCE_TIMES = (0, 1, 3, 7, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 23, 25, 27, 30)
+
+
+def solve(nx=200, ny=40, t_eval=REFERENCE_TIMES, dt=0.005, reactions=True,
           convection=True, k_uniform=None, edge=edge_temperature):
     """Returns x, y, t, T[nt, nx, ny], Y[nt, 4, nx, ny]"""
     n = nx * ny
@@ -262,6 +265,10 @@ def main():
     print("y at x=2mm,  t=30:", np.round(Y[-1, :, i2, jm], 3))
     print("y at x=50mm, t=30:", np.round(Y[-1, :, i50, jm], 3), "(initial", kinetics.Y0, ")")
     print(f"T range at t=30: {T[-1].min():.1f} .. {T[-1].max():.1f} K")
+    print("time at which mid-height T first exceeds 600 K:")
+    for xp in (0.002, 0.005, 0.01, 0.02, 0.03, 0.05, 0.08, 0.0995):
+        hot = np.where(T[:, int(xp / (Lx / len(x))), jm] > 600)[0]
+        print(f"  x = {xp * 1e3:5.1f} mm: " + (f"{t[hot[0]]:g} s" if len(hot) else "not by 30 s"))
 
 
 if __name__ == '__main__':
