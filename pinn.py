@@ -35,10 +35,13 @@ initial_mass = torch.tensor(kinetics.Y0)       # initial mass fractions [-]
 # time marching: fitting 0..30 s in one go does not work (stiff reactions), so I train
 # window by window and each window starts from the frozen end state of the one before
 t_ramp   = 1.0                                 # s, time constant of the hot-edge ramp-up
-WINDOWS  = [0.0, 1.0, 3.0, 7.0, 13.0, 21.0, 30.0]   # s, window boundaries
-EPOCHS   = [1500, 1000, 1000, 1000, 1000, 1000]     # Adam epochs per window
+WINDOWS  = [0.0, 2.0, 6.0, 11.0, 13.0, 14.0, 15.0, 16.0, 17.0, 20.0, 30.0]  # s, boundaries
+EPOCHS   = [1200, 800, 800, 800, 700, 700, 700, 700, 700, 700]   # Adam epochs per window
 LAYERS   = [3, 60, 60, 60, 5]                       # network: inputs, hidden layers, outputs
-LBFGS_ITERS = 500                                   # L-BFGS iterations after Adam, per window
+LBFGS_ITERS = 400                                   # L-BFGS iterations after Adam, per window
+CAUSAL_EPS  = 2.0                                   # causal weighting strength (0 = off)
+CAUSAL_BINS = 8                                     # time bins per window for causal weighting
+CAUSAL_FLOOR = 0.02                                 # smallest allowed causal weight
 t_end    = WINDOWS[-1]
 
 # scales that bring every loss term to order 1, so no hand-tuned weights
@@ -168,7 +171,7 @@ def pde_scales(model, x, y, t):
 
 
 # losses
-def loss_pde(model, x, y, t, scales=None):
+def loss_pde(model, x, y, t, scales=None, weights=None, per_point=False):
     x.requires_grad_(True)
     y.requires_grad_(True)
     t.requires_grad_(True)
@@ -202,10 +205,14 @@ def loss_pde(model, x, y, t, scales=None):
     if scales is None:
         scales = (rho_cp * dT_ref / model.dt + q_exo.detach().abs(), 1.0 / model.dt + r.detach())
     scale_thermal, scale_kin = scales
-    loss_thermal = torch.mean((res_thermal / scale_thermal) ** 2)
-    loss_kin = torch.mean((res_kinetics / scale_kin) ** 2)
-
-    return loss_thermal + loss_kin
+    # per point: heat residual + mean kinetics residual of the 4 reactions
+    point = (res_thermal / scale_thermal) ** 2 + torch.mean((res_kinetics / scale_kin) ** 2,
+                                                          dim=1, keepdim=True)
+    if per_point:
+        return point
+    if weights is not None:
+        return torch.mean(weights * point)
+    return torch.mean(point)
 
 
 def loss_bc(model, x_bc, y_bc, t_bc):
@@ -244,6 +251,22 @@ def sample_x(n):
     return torch.cat([uniform, clustered]).to(device)
 
 
+def causal_weights(point_loss, t, t0, dt):
+    """causal weights, Wang/Sankaran/Perdikaris 2022: a time bin gets exp(-eps * summed mean loss of
+    the earlier bins), so late times count once early ones are fitted. no gradient, with a floor
+    so late times never switch off completely
+    """
+    if CAUSAL_EPS <= 0:
+        return torch.ones_like(point_loss)
+    idx = ((t - t0) / dt * CAUSAL_BINS).long().clamp(0, CAUSAL_BINS - 1)[:, 0]
+    loss = point_loss.detach()[:, 0]
+    sums = torch.zeros(CAUSAL_BINS, device=loss.device).scatter_add_(0, idx, loss)
+    counts = torch.zeros(CAUSAL_BINS, device=loss.device).scatter_add_(0, idx, torch.ones_like(loss))
+    mean = sums / counts.clamp(min=1)
+    earlier = torch.cumsum(mean, 0) - mean
+    return torch.clamp(torch.exp(-CAUSAL_EPS * earlier), min=CAUSAL_FLOOR)[idx].unsqueeze(1)
+
+
 def train_window(model, epochs, Nf=2000, Nb=500, lbfgs_iters=0):
     """One window: Adam (lr 1e-3 down to 1e-5), then optionally L-BFGS on fixed points"""
     opt = torch.optim.Adam(model.net.parameters(), lr=1e-3)
@@ -260,7 +283,9 @@ def train_window(model, epochs, Nf=2000, Nb=500, lbfgs_iters=0):
     for epoch in range(epochs):
         x_f, y_f, t_f, x_bc, y_bc, t_bc = batch(Nf, Nb)
 
-        L_pde = loss_pde(model, x_f, y_f, t_f)
+        pt = loss_pde(model, x_f, y_f, t_f, per_point=True)
+        w_c = causal_weights(pt, t_f, t0, model.dt)
+        L_pde = torch.mean(w_c * pt)
         L_bc = loss_bc(model, x_bc, y_bc, t_bc)
         loss = L_pde + L_bc
 
@@ -279,6 +304,8 @@ def train_window(model, epochs, Nf=2000, Nb=500, lbfgs_iters=0):
         rounds = 2          # scales are refreshed between the rounds
         for rnd in range(rounds):
             scales = pde_scales(model, x_f, y_f, t_f)
+            weights = causal_weights(
+                loss_pde(model, x_f, y_f, t_f, scales=scales, per_point=True), t_f, t0, model.dt)
             lbfgs = torch.optim.LBFGS(model.net.parameters(), lr=1.0,
                                       max_iter=lbfgs_iters // rounds, history_size=50,
                                       line_search_fn='strong_wolfe',
@@ -286,7 +313,7 @@ def train_window(model, epochs, Nf=2000, Nb=500, lbfgs_iters=0):
 
             def closure():
                 lbfgs.zero_grad()
-                total = (loss_pde(model, x_f, y_f, t_f, scales=scales)
+                total = (loss_pde(model, x_f, y_f, t_f, scales=scales, weights=weights)
                          + loss_bc(model, x_bc, y_bc, t_bc))
                 total.backward()
                 return total
