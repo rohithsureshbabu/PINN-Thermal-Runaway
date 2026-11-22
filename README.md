@@ -51,9 +51,12 @@ python synthetic_data_generator.py   # adiabatic ARC-like curve, data/arc_synthe
   6 K at 1 s, 11 K at 3 s, 17 K at 7 s, 21 K at 10 s, 26 K at 13 s, then 91 K at 14 s and
   ~450 K from 17 s. At 13 s the PINN is 50-60 K too cold near the edge (417 K vs 471 K at
   x = 2 mm), so it never ignites and settles into a nearly static state. Shorter windows
-  and causal weighting did not fix this. Not tried: much more training, a bigger network,
-  or learning only a correction to a cheap conduction solution.
-- `synthetic_data_generator.py`: lumped ODE ground truth (adiabatic, no convection), same parameters as the PINN.
+  and causal weighting did not fix this.
+- tried, not merged: learning only a correction to the erfc conduction solution. Near-edge
+  T got within 6-12 K at 13 s, but whole-cell error got worse (36 K vs 26 K at 13 s) and
+  the runaway was still missed. Not tried: much more training, a bigger network, adaptive
+  sampling, a baseline that includes the layers.
+- use `reference_fd.py` for any quantitative result.
 - `isc_heat_ramp()` in `pinn.py` is not in the loss yet.
 - `train_pinn_experiment.py` only reads the yaml and makes a results folder, training is
   still a placeholder (use `pinn.py`).
