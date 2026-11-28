@@ -154,32 +154,34 @@ def load_arc_csv(csv_path, unit_time='auto', unit_temp='auto'):
     }
 
 
-def detect_runaway_onset(T_K: np.ndarray, t_s: np.ndarray,
-                        threshold_K: float = 350.0) -> Dict[str, Optional[float]]:
-    """first time T > threshold_K (350 K, about where the SEI starts to decompose).
-    dict with t_onset, T_onset, dT_dt_at_onset, idx_onset, all None if never reached
+def detect_runaway_onset(T_K, t_s, rate_K_s=1.0):
+    """runaway onset: first time dT/dt > rate_K_s (default 1 K/s, the usual T2 criterion in
+    abuse tests). dict with t_onset, T_onset, dT_dt_at_onset, idx_onset, all None if the
+    rate is never reached. For the start of self-heating use detect_self_heating_onset().
     """
-    # first sample above the threshold
-    idx_onset = np.argmax(T_K > threshold_K)
-
-    if idx_onset == 0 and T_K[0] <= threshold_K:
+    dT_dt = np.gradient(T_K, t_s)
+    above = np.nonzero(dT_dt > rate_K_s)[0]
+    if len(above) == 0:
         return {
             't_onset': None,
             'T_onset': None,
             'dT_dt_at_onset': None,
             'idx_onset': None,
-            'notes': f'Never reached threshold {threshold_K}K'
+            'notes': f'dT/dt never above {rate_K_s} K/s',
         }
+    i = above[0]
+    return {'t_onset': t_s[i], 'T_onset': T_K[i], 'dT_dt_at_onset': dT_dt[i], 'idx_onset': i}
 
-    # heating rate there
-    dT_dt = np.gradient(T_K, t_s)
 
-    return {
-        't_onset': t_s[idx_onset],
-        'T_onset': T_K[idx_onset],
-        'dT_dt_at_onset': dT_dt[idx_onset],
-        'idx_onset': idx_onset,
-    }
+def detect_self_heating_onset(T_K, t_s, rate_K_min=0.02):
+    """first time dT/dt > rate_K_min (0.02 K/min, the usual ARC detection limit), same dict as
+    detect_runaway_onset. Careful: heat-wait-seek files only record above this rate, so it
+    is simply the first sample there.
+    """
+    out = detect_runaway_onset(T_K, t_s, rate_K_min / 60.0)
+    if out['t_onset'] is None:
+        out['notes'] = f'dT/dt never above {rate_K_min} K/min'
+    return out
 
 
 def find_peak_temp(T_K, t_s):
@@ -201,7 +203,6 @@ def compute_arc_characteristics(arc_data):
     T = arc_data['T_K']
     dT_dt = arc_data['dT_dt_K_s']
 
-    # runaway onset
     runaway = detect_runaway_onset(T, t)
     peak = find_peak_temp(T, t)
 
@@ -218,7 +219,7 @@ def compute_arc_characteristics(arc_data):
     }
 
 
-def compute_validation_metrics(T_pred, T_true, t, t_onset_threshold=350.0):
+def compute_validation_metrics(T_pred, T_true, t, onset_rate_K_s=1.0):
     """MAE/RMSE of T_pred vs T_true, onset and peak errors, heating rate correlation and pass/fail
     flags (MAE < 10 K, onset within 10 s, correlation > 0.85)"""
     # 1. temperature error
@@ -228,12 +229,12 @@ def compute_validation_metrics(T_pred, T_true, t, t_onset_threshold=350.0):
     mape = np.mean(np.abs(error / T_true)) * 100
 
     # 2. onset error, this is the one that matters for safety
-    idx_onset_pred = np.argmax(T_pred > t_onset_threshold)
-    idx_onset_true = np.argmax(T_true > t_onset_threshold)
+    onset_pred = detect_runaway_onset(T_pred, t, onset_rate_K_s)
+    onset_true = detect_runaway_onset(T_true, t, onset_rate_K_s)
 
-    if idx_onset_pred > 0 and idx_onset_true > 0:
-        t_onset_pred = t[idx_onset_pred]
-        t_onset_true = t[idx_onset_true]
+    if onset_pred['t_onset'] is not None and onset_true['t_onset'] is not None:
+        t_onset_pred = onset_pred['t_onset']
+        t_onset_true = onset_true['t_onset']
         t_onset_error = abs(t_onset_pred - t_onset_true)
     else:
         t_onset_pred = None
@@ -314,7 +315,10 @@ if __name__ == '__main__':
 
         print("\nthermal runaway:")
         print(f"  Initial temperature: {chars['T_initial']:.1f} K")
-        print(f"  Runaway onset: {runaway['t_onset']:.1f} s @ {runaway['T_onset']:.0f} K")
+        if runaway['t_onset'] is None:
+            print(f"  Runaway onset: none ({runaway['notes']})")
+        else:
+            print(f"  Runaway onset: {runaway['t_onset']:.1f} s @ {runaway['T_onset']:.0f} K")
         print(f"  Peak temperature: {peak['T_peak']:.0f} K @ {peak['t_peak']:.0f} s")
         print(f"  Max heating rate: {chars['dT_dt_max']:.1f} K/s")
         print(f"  Total ΔT: {chars['ΔT_runaway']:.0f} K")

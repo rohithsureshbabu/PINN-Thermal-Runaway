@@ -62,6 +62,10 @@ peak = find_peak_temp(arc["T_K"], arc["t_s"])
 print(onset, peak)
 ```
 
+`detect_runaway_onset` uses dT/dt > 1 K/s (the usual runaway criterion in abuse tests).
+For the start of self-heating use `detect_self_heating_onset` (0.02 K/min), but note that
+the KIT files only record above that rate, so it is just the first sample there.
+
 The loader reads the units from the column headers (`_min`, `[s]`, `_C`, `[K]`,
 `°C` and similar), which is why the header above spells them out. Only when a
 header gives no hint does it fall back to guessing from the values, and that
