@@ -35,7 +35,8 @@ pip, see [docs/environment_setup.md](docs/environment_setup.md)).
 
 ```bash
 python reference_fd.py            # finite-volume reference, cached in data/reference_fd.npz
-python pinn.py                    # trains, prints the error against the reference, plots
+python pinn.py [seed]             # trains, prints the error against the reference, plots
+python train_pinn_experiment.py default   # same from config/experiments.yaml, writes results/<name>_<time>/
 python reference_fd.py --verify   # checks of the solver itself
 python synthetic_data_generator.py   # adiabatic ARC-like curve, data/arc_synthetic_nmc_100.csv
 ```
@@ -58,8 +59,9 @@ python synthetic_data_generator.py   # adiabatic ARC-like curve, data/arc_synthe
   sampling, a baseline that includes the layers.
 - use `reference_fd.py` for any quantitative result.
 - `isc_heat_ramp()` in `pinn.py` is not in the loss yet.
-- `train_pinn_experiment.py` only reads the yaml and makes a results folder, training is
-  still a placeholder (use `pinn.py`).
+- `train_pinn_experiment.py` trains with the settings of one block of the yaml (`default` is
+  what `pinn.py` does, `quick` is a 1 minute wiring check) and saves config, model, loss
+  plot and the error table.
 - `eval_pinn_on_arc.py` (MAE/RMSE vs a T(t) csv) and `load_experimental_data.py` (ARC csv
   loader, onset and peak) work on csv files, see [docs/real_data.md](docs/real_data.md).
   A 2D slab is not a whole-cell ARC measurement, so compare onset/peak only roughly.

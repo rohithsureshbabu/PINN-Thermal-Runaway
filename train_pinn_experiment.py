@@ -2,14 +2,25 @@
 
     python train_pinn_experiment.py <experiment_name> [config.yaml]
 
-So far this only reads the config and sets up a results folder, the training loop is
-not written yet (pinn.py is the script that really trains).
+Trains with pinn.train() and the settings of that experiment, compares with the finite-volume
+reference (python reference_fd.py first) and writes everything to results/<name>_<timestamp>/:
+config.yaml, model.pt, loss.png and errors.csv.
 """
+import os
 import sys
+import csv
 import yaml
-import torch
 from pathlib import Path
 from datetime import datetime
+
+os.environ.setdefault("MPLBACKEND", "Agg")
+import torch
+import matplotlib.pyplot as plt
+
+import pinn
+
+TRAIN_KEYS = ('seed', 'layers', 'windows', 'epochs', 'lbfgs_iters', 'causal_eps')
+
 
 def load_config(config_file, experiment_name):
     """Load one experiment from the yaml file, ValueError if the name is not in it."""
@@ -20,50 +31,55 @@ def load_config(config_file, experiment_name):
         raise ValueError(f"Experiment '{experiment_name}' not found. Available: {available}")
     return all_configs[experiment_name]
 
+
 def run_experiment(config_file, experiment_name):
-    """print the config, make results/<name>_<timestamp>/ and return it (no training yet)"""
+    """train, compare with the reference, write the results folder and return it"""
     config = load_config(config_file, experiment_name)
-    desc = config.get('description', 'Unknown')
-    print(f"\n{'='*70}")
-    print(f"Running: {experiment_name}")
-    print(f"Description: {desc}")
-    print(f"{'='*70}\n")
+    print(f"Running: {experiment_name} - {config.get('description', '')}")
+    if len(config['epochs']) != len(config['windows']) - 1:
+        raise ValueError("epochs needs one entry per window (len(windows) - 1)")
 
-    # results folder with a timestamp
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    results_dir = f"results/{experiment_name}_{timestamp}"
-    Path(results_dir).mkdir(parents=True, exist_ok=True)
+    results_dir = Path(f"results/{experiment_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
+    results_dir.mkdir(parents=True, exist_ok=True)
+    with open(results_dir / 'config.yaml', 'w') as f:
+        yaml.safe_dump({experiment_name: config}, f)
 
-    print(f"Results will be saved to: {results_dir}/")
-    print(f"Network layers: {config['network_layers']}")
-    print(f"Training epochs: {config['training']['epochs']}")
-    print(f"Physics params:")
-    for key, val in config['physics'].items():
-        if key not in ['arrhenius', 'isc_params']:
-            print(f"  {key}: {val}")
-    print("\n(Training starts here...)\n")
+    model, history = pinn.train(**{k: config[k] for k in TRAIN_KEYS})
+    torch.save(model.state_dict(), results_dir / 'model.pt')
 
-    # TODO: build the model from the config, train it, compare with the synthetic curve
-    # and save plots + metrics. pinn.py has the working training loop for now.
+    plt.figure(figsize=(6, 4))
+    plt.plot(history['pde'], label='PDE')
+    plt.plot(history['bc'], label='BC')
+    plt.yscale('log')
+    plt.xlabel('epoch (all windows in a row)')
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(results_dir / 'loss.png')
 
+    _, rows = pinn.compare_with_reference(model)
+    if rows:
+        with open(results_dir / 'errors.csv', 'w', newline='') as f:
+            w = csv.writer(f)
+            w.writerow(['t_s', 'T_rmse', 'T_max', 'T_rmse_near', 'y1_rmse_near', 'y2_rmse_near',
+                        'y3_rmse_near', 'y4_rmse_near'])
+            w.writerows(rows)
     return results_dir
+
 
 if __name__ == '__main__':
     if len(sys.argv) < 2:
         print("Usage: python train_pinn_experiment.py <experiment_name> [config_file]")
-        print("\nExample experiments (from config/experiments.yaml):")
+        print("\nExperiments in config/experiments.yaml:")
         try:
             with open('config/experiments.yaml', 'r') as f:
-                configs = yaml.safe_load(f)
-                for exp_name in configs.keys():
+                for exp_name in yaml.safe_load(f).keys():
                     print(f"  - {exp_name}")
-        except:
+        except FileNotFoundError:
             print("  (config/experiments.yaml not found)")
         sys.exit(1)
 
     exp_name = sys.argv[1]
     config_file = sys.argv[2] if len(sys.argv) > 2 else 'config/experiments.yaml'
-
     try:
         results_dir = run_experiment(config_file, exp_name)
         print(f"\nresults folder: {results_dir}")
