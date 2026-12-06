@@ -1,46 +1,20 @@
-# experiment settings: network, loss weights, training and physics switches
+# experiment settings for train_pinn_experiment.py, one block per experiment
+# windows: time window boundaries [s], epochs: Adam epochs per window (one less than windows)
 
-baseline:
-  description: "Original model: constant ISC heat source (reproduces initial behavior)"
-  network_layers: [3, 60, 60, 60, 1]  # Single temperature output
-  loss_weights:   # applied to nondimensionalised loss terms, so all are O(1)
-    pde: 1.0
-    ic: 1.0
-    bc: 1.0
-  training:
-    epochs: 10000
-    nf: 2000        # Collocation points sampled in domain for PDE
-    nb: 500         # Boundary and IC points
-    learning_rate: 1.0e-3
-  physics:
-    arrhenius_enabled: false
-    isc_enabled: true
-    isc_constant_q: 4.0e+7  # Constant heat source [W/m³]
+default:
+  description: "time windows, Adam + L-BFGS, causal weighting (what pinn.py does)"
+  seed: 0
+  layers: [3, 60, 60, 60, 5]      # inputs (x, y, t), hidden, outputs (T, y1..y4)
+  windows: [0.0, 2.0, 6.0, 11.0, 13.0, 14.0, 15.0, 16.0, 17.0, 20.0, 30.0]
+  epochs: [1200, 800, 800, 800, 700, 700, 700, 700, 700, 700]
+  lbfgs_iters: 400
+  causal_eps: 2.0                 # 0 switches causal weighting off
 
-arrhenius_only:
-  description: "Arrhenius reactions, no ISC initiation (global exothermic)"
-  network_layers: [3, 60, 60, 60, 5]  # 5 outputs: [T, y_1, y_2, y_3, y_4]
-  loss_weights:   # applied to nondimensionalised loss terms, so all are O(1)
-    pde: 1.0
-    kinetics: 1.0   # dy_i/dt + r_i = 0
-    ic: 1.0
-    bc: 1.0
-  training:
-    epochs: 10000
-    nf: 2000
-    nb: 500
-    learning_rate: 1.0e-3
-  physics:
-    arrhenius_enabled: true
-    isc_enabled: false
-    # Four decomposition reactions of the Hatchard / Kim model, with the values
-    # tabulated in Ostanek et al., J. Electrochem. Soc. 170, 090512 (2023), Tables I-II.
-    # Same numbers as kinetics.py, which pinn.py and the data generator import.
-    # Stages: SEI decomposition, SEI regrowth, electrolyte, cathode.
-    # Rate r_i = A_i * exp(-E_i / (R*T)) * y_i, heat q = sum_i H_i * r_i.
-    arrhenius:
-      A_arr: [1.667e+15, 2.5e+13, 5.14e+25, 6.667e+11]  # Frequency factors [1/s]
-      E_arr: [1.3508e+5, 1.3508e+5, 2.74e+5, 1.396e+5]  # Activation energies [J/mol]
-      dh_J_per_g: [257, 1714, 155, 314]              # Reaction enthalpies [J/g]
-      mass_g: [8.08, 8.08, 5.38, 16.16]              # Reactant masses, 18650 cell [g]
-      y0_arr: [0.15, 0.75, 1.0, 0.96]                # Initial remaining fractions
+quick:
+  description: "tiny run (2 windows, a few epochs) to check that everything is wired up"
+  seed: 0
+  layers: [3, 20, 20, 5]
+  windows: [0.0, 1.0, 2.0]
+  epochs: [30, 30]
+  lbfgs_iters: 20
+  causal_eps: 2.0

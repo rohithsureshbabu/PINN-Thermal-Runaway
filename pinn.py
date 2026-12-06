@@ -1,5 +1,6 @@
 # %%
 import os
+import sys
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 import numpy as np
@@ -42,7 +43,6 @@ LBFGS_ITERS = 400                                   # L-BFGS iterations after Ad
 CAUSAL_EPS  = 2.0                                   # causal weighting strength (0 = off)
 CAUSAL_BINS = 8                                     # time bins per window for causal weighting
 CAUSAL_FLOOR = 0.02                                 # smallest allowed causal weight
-t_end    = WINDOWS[-1]
 
 # scales that bring every loss term to order 1, so no hand-tuned weights
 dT_ref   = T_surface - T0                      # K, temperature scale
@@ -111,7 +111,7 @@ class ThermalPINN(nn.Module):
 
 
 class MarchingPINN(nn.Module):
-    """All windows together, works for any t in [0, t_end]"""
+    """All windows together, works for any t in [0, end of the last window]"""
 
     def __init__(self, windows):
         super().__init__()
@@ -251,12 +251,12 @@ def sample_x(n):
     return torch.cat([uniform, clustered]).to(device)
 
 
-def causal_weights(point_loss, t, t0, dt):
+def causal_weights(point_loss, t, t0, dt, eps=CAUSAL_EPS):
     """causal weights, Wang/Sankaran/Perdikaris 2022: a time bin gets exp(-eps * summed mean loss of
     the earlier bins), so late times count once early ones are fitted. no gradient, with a floor
     so late times never switch off completely
     """
-    if CAUSAL_EPS <= 0:
+    if eps <= 0:
         return torch.ones_like(point_loss)
     idx = ((t - t0) / dt * CAUSAL_BINS).long().clamp(0, CAUSAL_BINS - 1)[:, 0]
     loss = point_loss.detach()[:, 0]
@@ -264,10 +264,10 @@ def causal_weights(point_loss, t, t0, dt):
     counts = torch.zeros(CAUSAL_BINS, device=loss.device).scatter_add_(0, idx, torch.ones_like(loss))
     mean = sums / counts.clamp(min=1)
     earlier = torch.cumsum(mean, 0) - mean
-    return torch.clamp(torch.exp(-CAUSAL_EPS * earlier), min=CAUSAL_FLOOR)[idx].unsqueeze(1)
+    return torch.clamp(torch.exp(-eps * earlier), min=CAUSAL_FLOOR)[idx].unsqueeze(1)
 
 
-def train_window(model, epochs, Nf=2000, Nb=500, lbfgs_iters=0):
+def train_window(model, epochs, Nf=2000, Nb=500, lbfgs_iters=0, causal_eps=CAUSAL_EPS):
     """One window: Adam (lr 1e-3 down to 1e-5), then optionally L-BFGS on fixed points"""
     opt = torch.optim.Adam(model.net.parameters(), lr=1e-3)
     sched = torch.optim.lr_scheduler.ExponentialLR(opt, gamma=0.01 ** (1.0 / epochs))
@@ -284,7 +284,7 @@ def train_window(model, epochs, Nf=2000, Nb=500, lbfgs_iters=0):
         x_f, y_f, t_f, x_bc, y_bc, t_bc = batch(Nf, Nb)
 
         pt = loss_pde(model, x_f, y_f, t_f, per_point=True)
-        w_c = causal_weights(pt, t_f, t0, model.dt)
+        w_c = causal_weights(pt, t_f, t0, model.dt, causal_eps)
         L_pde = torch.mean(w_c * pt)
         L_bc = loss_bc(model, x_bc, y_bc, t_bc)
         loss = L_pde + L_bc
@@ -305,7 +305,8 @@ def train_window(model, epochs, Nf=2000, Nb=500, lbfgs_iters=0):
         for rnd in range(rounds):
             scales = pde_scales(model, x_f, y_f, t_f)
             weights = causal_weights(
-                loss_pde(model, x_f, y_f, t_f, scales=scales, per_point=True), t_f, t0, model.dt)
+                loss_pde(model, x_f, y_f, t_f, scales=scales, per_point=True), t_f, t0, model.dt,
+                causal_eps)
             lbfgs = torch.optim.LBFGS(model.net.parameters(), lr=1.0,
                                       max_iter=lbfgs_iters // rounds, history_size=50,
                                       line_search_fn='strong_wolfe',
@@ -337,45 +338,50 @@ def train_window(model, epochs, Nf=2000, Nb=500, lbfgs_iters=0):
     return history
 
 
-# Training: one window after the other
-windows, history = [], {'pde': [], 'bc': []}
-prev = None
-for k, epochs in enumerate(EPOCHS):
-    t_a, t_b = WINDOWS[k], WINDOWS[k + 1]
-    print(f"Window {k + 1}/{len(EPOCHS)}: t in [{t_a:g}, {t_b:g}] s")
-    w = ThermalPINN(LAYERS, prev=prev, t_start=t_a, dt=t_b - t_a).to(device)
-    h = train_window(w, epochs, lbfgs_iters=LBFGS_ITERS)
-    for p in w.parameters():          # frozen, it is only the start state for the next window
-        p.requires_grad_(False)
-    windows.append(w)
-    prev = w
-    history['pde'] += h['pde']
-    history['bc'] += h['bc']
+# training: one window after the other
+def train(seed=0, windows=WINDOWS, epochs=EPOCHS, layers=LAYERS, lbfgs_iters=LBFGS_ITERS,
+          causal_eps=CAUSAL_EPS):
+    """Train all windows in order, returns the MarchingPINN and the loss history"""
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    trained, history = [], {'pde': [], 'bc': []}
+    prev = None
+    for k, n_epochs in enumerate(epochs):
+        t_a, t_b = windows[k], windows[k + 1]
+        print(f"Window {k + 1}/{len(epochs)}: t in [{t_a:g}, {t_b:g}] s")
+        w = ThermalPINN(layers, prev=prev, t_start=t_a, dt=t_b - t_a).to(device)
+        h = train_window(w, n_epochs, lbfgs_iters=lbfgs_iters, causal_eps=causal_eps)
+        for p in w.parameters():          # frozen, it is only the start state for the next window
+            p.requires_grad_(False)
+        trained.append(w)
+        prev = w
+        history['pde'] += h['pde']
+        history['bc'] += h['bc']
+    model = MarchingPINN(trained)
+    model.eval()
+    return model, history
 
-model = MarchingPINN(windows)
-model.eval()
 
-epochs_axis = range(len(history['pde']))
-bounds = np.cumsum(EPOCHS)[:-1]
-for key, color, title in (('pde', 'b', 'PDE Residual Loss'), ('bc', 'r', 'Boundary Condition Loss')):
-    plt.figure(figsize=(6, 4))
-    plt.plot(epochs_axis, history[key], color + '-', linewidth=0.6)
-    for b in bounds:
-        plt.axvline(b, color='gray', linestyle=':')
-    plt.yscale('log')
-    plt.xlabel('Epoch (dotted lines: next time window)')
-    plt.ylabel(f'{title} (log scale)')
-    plt.title(f'{title} during Training')
-    plt.grid(True)
-    plt.tight_layout()
-    plt.show()
-
-print("Training complete.")
+def plot_history(history, epochs):
+    epochs_axis = range(len(history['pde']))
+    bounds = np.cumsum(epochs)[:-1]
+    for key, color, title in (('pde', 'b', 'PDE Residual Loss'), ('bc', 'r', 'Boundary Condition Loss')):
+        plt.figure(figsize=(6, 4))
+        plt.plot(epochs_axis, history[key], color + '-', linewidth=0.6)
+        for b in bounds:
+            plt.axvline(b, color='gray', linestyle=':')
+        plt.yscale('log')
+        plt.xlabel('Epoch (dotted lines: next time window)')
+        plt.ylabel(f'{title} (log scale)')
+        plt.title(f'{title} during Training')
+        plt.grid(True)
+        plt.tight_layout()
+        plt.show()
 
 
 # %%
 # Evaluation
-def predict_grid(t_value, x_np, y_np):
+def predict_grid(model, t_value, x_np, y_np):
     """Model on a regular (x, y) grid at one time: T [nx, ny] and y [4, nx, ny]"""
     X, Y = np.meshgrid(x_np, y_np, indexing='ij')
     xt = torch.tensor(X.reshape(-1, 1), dtype=torch.float32, device=device)
@@ -387,65 +393,84 @@ def predict_grid(t_value, x_np, y_np):
             ys.cpu().numpy().T.reshape(4, len(x_np), len(y_np)))
 
 
-def compare_with_reference(path='data/reference_fd.npz', active_x=0.015):
-    """Error of the PINN against the finite-volume solution from reference_fd.py"""
+def compare_with_reference(model, path='data/reference_fd.npz', active_x=0.015, verbose=True):
+    """Error of the PINN against the finite-volume solution from reference_fd.py.
+    Returns the reference and a list of rows (t, T rmse, T max, T rmse near, y rmse near x4)."""
     if not os.path.exists(path):
         print(f"No reference found. Run `python reference_fd.py` first to create {path}.")
-        return None
+        return None, []
+    t_last = model.windows[-1].t_start + model.windows[-1].dt
     ref = np.load(path)
     x, y, t_ref, T_ref, Y_ref = ref['x'], ref['y'], ref['t'], ref['T'], ref['Y']
     near = x < active_x                    # region where the heating and reactions happen
-    print(f"\nPINN vs finite-volume reference (rows: time; 'near' = x < {active_x * 1e3:.0f} mm)")
-    print(f"{'t [s]':>6} {'T rmse':>8} {'T max':>8} {'T rmse near':>12} "
-          f"{'y rmse near (4 reactions)':>34}")
+    if verbose:
+        print(f"\nPINN vs finite-volume reference (rows: time; 'near' = x < {active_x * 1e3:.0f} mm)")
+        print(f"{'t [s]':>6} {'T rmse':>8} {'T max':>8} {'T rmse near':>12} "
+              f"{'y rmse near (4 reactions)':>34}")
+    rows = []
     for ti, tv in enumerate(t_ref):
-        if tv > t_end:
+        if tv > t_last:
             continue                       # beyond the trained windows
-        T_p, Y_p = predict_grid(tv, x, y)
+        T_p, Y_p = predict_grid(model, tv, x, y)
         dT = T_p - T_ref[ti]
         dY = Y_p - Y_ref[ti]
         y_rmse = np.sqrt((dY[:, near, :] ** 2).mean(axis=(1, 2)))
-        print(f"{tv:6.0f} {np.sqrt((dT ** 2).mean()):8.2f} {np.abs(dT).max():8.1f} "
-              f"{np.sqrt((dT[near] ** 2).mean()):12.2f}   " + " ".join(f"{v:6.3f}" for v in y_rmse))
-    return ref
+        row = (float(tv), float(np.sqrt((dT ** 2).mean())), float(np.abs(dT).max()),
+               float(np.sqrt((dT[near] ** 2).mean())), *[float(v) for v in y_rmse])
+        rows.append(row)
+        if verbose:
+            print(f"{tv:6.0f} {row[1]:8.2f} {row[2]:8.1f} {row[3]:12.2f}   "
+                  + " ".join(f"{v:6.3f}" for v in y_rmse))
+    return ref, rows
 
 
-ref = compare_with_reference()
+def plot_fields(model, ref):
+    t_last = model.windows[-1].t_start + model.windows[-1].dt
+    x_plot = np.linspace(0, Lx, 1000)
+    y_plot = np.linspace(0, Ly, 500)
+    T_grid, _ = predict_grid(model, t_last, x_plot, y_plot)
+    X, Y = np.meshgrid(x_plot, y_plot, indexing='ij')
 
-x_plot = np.linspace(0, Lx, 1000)
-y_plot = np.linspace(0, Ly, 500)
-T_grid, _ = predict_grid(t_end, x_plot, y_plot)
-X, Y = np.meshgrid(x_plot, y_plot, indexing='ij')
-
-plt.figure(figsize=(8, 4))
-cp = plt.contourf(X, Y, T_grid, 50, cmap='hot_r')
-plt.colorbar(cp, label='Temperature [K]')
-plt.xlabel('x [m]')
-plt.ylabel('y [m]')
-plt.title(f'Temperature Distribution at t = {t_end:g} s')
-plt.tight_layout()
-plt.show()
-
-if ref is not None:
-    jm = len(ref['y']) // 2
-    plt.figure(figsize=(7, 4))
-    for tv, color in ((10.0, 'tab:blue'), (30.0, 'tab:red')):
-        if tv > t_end:
-            continue
-        ti = int(np.argmin(np.abs(ref['t'] - tv)))
-        T_p, _ = predict_grid(tv, ref['x'], ref['y'])
-        plt.plot(ref['x'] * 1e3, ref['T'][ti][:, jm], color=color, linestyle='-',
-                 label=f'reference, t={tv:g} s')
-        plt.plot(ref['x'] * 1e3, T_p[:, jm], color=color, linestyle='--',
-                 label=f'PINN, t={tv:g} s')
-    plt.xlim(0, 30)
-    plt.xlabel('x [mm]')
-    plt.ylabel('T [K] at mid-height')
-    plt.title('PINN vs finite-volume reference')
-    plt.grid(True)
-    plt.legend()
+    plt.figure(figsize=(8, 4))
+    cp = plt.contourf(X, Y, T_grid, 50, cmap='hot_r')
+    plt.colorbar(cp, label='Temperature [K]')
+    plt.xlabel('x [m]')
+    plt.ylabel('y [m]')
+    plt.title(f'Temperature Distribution at t = {t_last:g} s')
     plt.tight_layout()
     plt.show()
+
+    if ref is not None:
+        jm = len(ref['y']) // 2
+        plt.figure(figsize=(7, 4))
+        for tv, color in ((10.0, 'tab:blue'), (30.0, 'tab:red')):
+            if tv > t_last:
+                continue
+            ti = int(np.argmin(np.abs(ref['t'] - tv)))
+            T_p, _ = predict_grid(model, tv, ref['x'], ref['y'])
+            plt.plot(ref['x'] * 1e3, ref['T'][ti][:, jm], color=color, linestyle='-',
+                     label=f'reference, t={tv:g} s')
+            plt.plot(ref['x'] * 1e3, T_p[:, jm], color=color, linestyle='--',
+                     label=f'PINN, t={tv:g} s')
+        plt.xlim(0, 30)
+        plt.xlabel('x [mm]')
+        plt.ylabel('T [K] at mid-height')
+        plt.title('PINN vs finite-volume reference')
+        plt.grid(True)
+        plt.legend()
+        plt.tight_layout()
+        plt.show()
+
+
+if __name__ == '__main__':
+    # python pinn.py [seed]
+    seed = int(sys.argv[1]) if len(sys.argv) > 1 else 0
+    model, history = train(seed)
+    plot_history(history, EPOCHS)
+    print("Training complete.")
+    ref, _ = compare_with_reference(model)
+    plot_fields(model, ref)
+
 
 # %%
 
