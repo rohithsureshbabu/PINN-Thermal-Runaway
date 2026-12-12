@@ -54,10 +54,24 @@ python synthetic_data_generator.py   # adiabatic ARC-like curve, data/arc_synthe
   ~450 K from 17 s. At 13 s the PINN is 50-60 K too cold near the edge (417 K vs 471 K at
   x = 2 mm), so it never ignites and settles into a nearly static state. Shorter windows
   and causal weighting did not fix this.
+- seed spread (whole-cell T RMSE in K, seeds 0/1/2 of `python pinn.py <seed>`):
+
+  | t [s] | 1 | 7 | 13 | 14 | 17 | 30 |
+  |---|---|---|---|---|---|---|
+  | seed 0 | 18 | 59 | 35 | 81 | 395 | 446 |
+  | seed 1 | 8 | 19 | 17 | 85 | 413 | 465 |
+  | seed 2 | 6 | 22 | 31 | 98 | 424 | 471 |
+
+  The pre-ignition error varies a lot with the seed (in seed 0 two early L-BFGS rounds
+  went to NaN and were rejected), the runaway is missed in all three.
+- also tried on seed 0, same result as the plain run within ~2 K at every time: adding
+  residual-based points near the edge (x < 8 mm) in the windows after 11 s, and on top of
+  that a data term on the reference T for x < 10 mm. Both left out of the code since they
+  change nothing.
 - tried, not merged: learning only a correction to the erfc conduction solution. Near-edge
   T got within 6-12 K at 13 s, but whole-cell error got worse (36 K vs 26 K at 13 s) and
-  the runaway was still missed. Not tried: much more training, a bigger network, adaptive
-  sampling, a baseline that includes the layers.
+  the runaway was still missed. Not tried: much more training, a bigger network, a baseline
+  that includes the layers.
 - use `reference_fd.py` for any quantitative result.
 - `isc_heat_ramp()` in `pinn.py` is not in the loss yet.
 - `train_pinn_experiment.py` trains with the settings of one block of the yaml (`default` is
