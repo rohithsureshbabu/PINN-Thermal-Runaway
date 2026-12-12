@@ -38,6 +38,7 @@ python reference_fd.py            # finite-volume reference, cached in data/refe
 python pinn.py [seed]             # trains, prints the error against the reference, plots
 python train_pinn_experiment.py default   # same from config/experiments.yaml, writes results/<name>_<time>/
 python reference_fd.py --verify   # checks of the solver itself
+python -m unittest discover tests   # small checks, about a minute
 python synthetic_data_generator.py   # adiabatic ARC-like curve, data/arc_synthetic_nmc_100.csv
 ```
 
