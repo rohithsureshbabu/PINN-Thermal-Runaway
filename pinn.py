@@ -54,6 +54,26 @@ grad_ref = dT_ref / Ly                         # K/m, temperature gradient scale
 x_stretch = 0.001                              # m, stretching length of the x input
 x_b       = 0.003                              # m, width of the edge-layer terms
 
+# layer interfaces along y (collector/electrode, electrode/separator). ky jumps there
+# (200 -> 3 -> 0.2), so T has a kink and the flux ky dT/dy must be continuous. a net that
+# sees plain y is smooth across the interfaces and loses heat there (the cell then ignites
+# ~12 s too late). so the net sees the thermal resistance from the bottom, r(y) = int dy/ky,
+# instead of y: T = f(r) gives ky dT/dy = df/dr, continuous for any smooth f.
+Y_IF      = (Ly / 10, 8 * Ly / 10)             # m
+ky_layers = (k_regions['collector'][1], k_regions['electrode'][1], k_regions['separator'][1])
+r_layers  = (Y_IF[0] / ky_layers[0], (Y_IF[1] - Y_IF[0]) / ky_layers[1],
+             (Ly - Y_IF[1]) / ky_layers[2])    # [m^2 K/W]
+r_total   = sum(r_layers)
+r_stretch = r_layers[0]                        # log stretch so the thin collector is not squeezed to ~0
+
+
+def y_input(y):
+    """net input for y: thermal resistance from the bottom, log stretched to [0, 1]"""
+    r = (torch.clamp(y, max=Y_IF[0]) / ky_layers[0]
+         + torch.clamp(y - Y_IF[0], min=0.0, max=Y_IF[1] - Y_IF[0]) / ky_layers[1]
+         + torch.clamp(y - Y_IF[1], min=0.0) / ky_layers[2])
+    return torch.log1p(r / r_stretch) / np.log1p(r_total / r_stretch)
+
 
 def edge_temperature(t):
     """hot edge temperature, ramps from T0 to T_surface with time constant t_ramp"""
@@ -92,7 +112,7 @@ class ThermalPINN(nn.Module):
         # inputs scaled to [0, 1], x stretched (log) to resolve the edge layer.
         # derivatives are still taken w.r.t. the real x, y, t
         xs = torch.log1p(x / x_stretch) / np.log1p(Lx / x_stretch)
-        raw_out = self.net(torch.cat([xs, y / Ly, tau / self.dt], dim=1))
+        raw_out = self.net(torch.cat([xs, y_input(y), tau / self.dt], dim=1))
 
         T_a, Y_a = self.start_state(x, y)
         s = tau / self.dt
@@ -103,9 +123,12 @@ class ThermalPINN(nn.Module):
         T_edge_change = edge_temperature(t) - edge_temperature(torch.full_like(t, self.t_start))
         T = T_a + edge * T_edge_change + s * (1.0 - edge) * dT_ref * raw_out[:, 0:1]
 
-        # reaction fractions: start from the previous ones, stay positive, can only go down
-        rate = torch.nn.functional.softplus(raw_out[:, 1:5])
-        y_state = Y_a * torch.exp(-s * rate)
+        # reaction fractions: y = y_start exp(-k(T) tau c), the exact solution for constant T
+        # when c = 1. the net only learns the correction c = exp(5 tanh(out / 5)), so the
+        # reactions run at the Arrhenius rate from the start instead of having to be found
+        # (a free softplus rate went to ~0 everywhere and never came back where it got hot)
+        c = torch.exp(5.0 * torch.tanh(raw_out[:, 1:5] / 5.0))
+        y_state = Y_a * torch.exp(-tau * arrhenius(T) * c)
 
         return T, y_state
 
@@ -143,18 +166,28 @@ def select_conductivity(x, y):
     return kx, ky
 
 
-def reaction_rates(T, y_state):
-    """Reaction rate of each stage, r_i = k_i(T) * y_i [1/s]"""
+def arrhenius(T):
+    """rate constants k_i(T) [1/s], shape (N, 4)"""
     # clamp T so exp(-E/RT) cannot blow up when L-BFGS tries a crazy step
     # (nothing physical is outside 250-1300 K, the adiabatic limit is ~1000 K)
     T_phys = torch.clamp(T, 250.0, 1300.0)
-    k = k0_coef.to(device) * torch.exp(-E_act.to(device) / (R_gas * T_phys))
-    return k * y_state
+    return k0_coef.to(T.device) * torch.exp(-E_act.to(T.device) / (R_gas * T_phys))
+
+
+def reaction_rates(T, y_state):
+    """Reaction rate of each stage, r_i = k_i(T) * y_i [1/s]"""
+    return arrhenius(T) * y_state
 
 
 def compute_exothermic_heat(T, y_state):
     """Volumetric heat release q = sum_i H_i * r_i [W/m^3]. The same r_i also consumes y_i."""
     return torch.sum(H_vol.to(device) * reaction_rates(T, y_state), dim=1, keepdim=True)
+
+
+def residual_scales(dt, q_exo, r):
+    """divisors of the heat and kinetics residuals (no gradient). the kinetics one grows only with
+    sqrt(r): with 1/dt + r a reaction that is skipped costs at most 1 per point, too cheap."""
+    return rho_cp * dT_ref / dt + q_exo.abs(), 1.0 / dt + torch.sqrt(r / dt)
 
 
 def pde_scales(model, x, y, t):
@@ -167,7 +200,7 @@ def pde_scales(model, x, y, t):
         T, y_state = model(x, y, t)
         r = reaction_rates(T, y_state)
         q_exo = torch.sum(H_vol.to(device) * r, dim=1, keepdim=True)
-    return rho_cp * dT_ref / model.dt + q_exo.abs(), 1.0 / model.dt + r
+    return residual_scales(model.dt, q_exo, r)
 
 
 # losses
@@ -203,7 +236,7 @@ def loss_pde(model, x, y, t, scales=None, weights=None, per_point=False):
     # size, so the loss stays order 1 where the reactions are stiff. The scales follow the
     # prediction (no gradient through them) unless `scales` from pde_scales() is given.
     if scales is None:
-        scales = (rho_cp * dT_ref / model.dt + q_exo.detach().abs(), 1.0 / model.dt + r.detach())
+        scales = residual_scales(model.dt, q_exo.detach(), r.detach())
     scale_thermal, scale_kin = scales
     # per point: heat residual + mean kinetics residual of the 4 reactions
     point = (res_thermal / scale_thermal) ** 2 + torch.mean((res_kinetics / scale_kin) ** 2,

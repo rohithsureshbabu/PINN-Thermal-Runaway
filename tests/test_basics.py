@@ -74,6 +74,23 @@ class TestPinnConstraints(unittest.TestCase):
         T_edge, _ = net(torch.zeros(1, 1), y[:1], t)
         self.assertAlmostEqual(T_edge.item(), pinn.edge_temperature(t).item(), places=3)
 
+    def test_flux_continuous_across_layers(self):
+        # ky dT/dy must be the same on both sides of each layer interface, for any weights
+        import torch
+        import pinn
+        torch.manual_seed(0)
+        net = pinn.ThermalPINN([3, 8, 8, 5], t_start=0.0, dt=2.0)
+        x = torch.linspace(0.001, 0.05, 6)[:, None]
+        t = torch.full_like(x, 1.0)
+        for y_if in pinn.Y_IF:
+            flux = []
+            for side in (-1e-7, 1e-7):
+                y = torch.full_like(x, y_if + side).requires_grad_()
+                T, _ = net(x, y, t)
+                T_y = torch.autograd.grad(T.sum(), y)[0]
+                flux.append(pinn.select_conductivity(x, y)[1] * T_y)
+            self.assertTrue(torch.allclose(flux[0], flux[1], rtol=1e-2, atol=1e-3))
+
 
 if __name__ == '__main__':
     unittest.main()
