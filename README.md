@@ -26,7 +26,10 @@ cathode term). Not fitted to any cell, so timings are indicative only. Adiabatic
 
 Network: (x, y, t) -> [T, y1..y4], MLP 3-60-60-60-5 with sigmoid, trained in time
 windows (Adam, then L-BFGS, causal weighting). Start state and the hot edge are built
-into the formula, each loss term is divided by its natural scale.
+into the formula, each loss term is divided by its natural scale. y goes into the net as
+the thermal resistance from the bottom, r(y) = int dy/ky, so the heat flux ky dT/dy is
+continuous across the layers for any weights. The reaction fractions are
+y = y_start exp(-k(T) tau c) with a learned correction c (c = 1 is exact for constant T).
 
 ## Running it
 
@@ -40,6 +43,7 @@ python train_pinn_experiment.py default   # same from config/experiments.yaml, w
 python reference_fd.py --verify   # checks of the solver itself
 python -m unittest discover tests   # small checks, about a minute
 python synthetic_data_generator.py   # adiabatic ARC-like curve, data/arc_synthetic_nmc_100.csv
+python ignition_0d.py             # why the runaway is missed, 0d version, ~20 min
 ```
 
 ## What works and what doesn't yet
@@ -49,29 +53,37 @@ python synthetic_data_generator.py   # adiabatic ARC-like curve, data/arc_synthe
   before ignition (0.16 K), and grid/time-step refinement (~6 K and ~1 K at 30 s). Heat
   conducts in for ~10 s, ignites at x = 2 mm at 14 s and the front has swept the cell by
   17 s (500 to 900 K, all reactants used up at 30 s).
-- `pinn.py`: **does not capture the runaway.** One 30 min CPU run: whole-cell T RMSE of
-  6 K at 1 s, 11 K at 3 s, 17 K at 7 s, 21 K at 10 s, 26 K at 13 s, then 91 K at 14 s and
-  ~450 K from 17 s. At 13 s the PINN is 50-60 K too cold near the edge (417 K vs 471 K at
-  x = 2 mm), so it never ignites and settles into a nearly static state. Shorter windows
-  and causal weighting did not fix this.
-- seed spread (whole-cell T RMSE in K, seeds 0/1/2 of `python pinn.py <seed>`):
+- `pinn.py`: follows the reference up to ignition, **does not capture the runaway.**
+  T RMSE in K, seeds 0/1/2 of `python pinn.py <seed>` (~35 min each on a laptop CPU):
 
-  | t [s] | 1 | 7 | 13 | 14 | 17 | 30 |
-  |---|---|---|---|---|---|---|
-  | seed 0 | 18 | 59 | 35 | 81 | 395 | 446 |
-  | seed 1 | 8 | 19 | 17 | 85 | 413 | 465 |
-  | seed 2 | 6 | 22 | 31 | 98 | 424 | 471 |
+  | t [s] | 1 | 3 | 7 | 10 | 13 | 14 | 17 | 30 |
+  |---|---|---|---|---|---|---|---|---|
+  | whole cell | 4/3/6 | 9/7/15 | 20/17/33 | 23/23/34 | 22/29/30 | 88/88/87 | 399/390/392 | 444/428/439 |
+  | x < 15 mm | 8/8/11 | 13/11/24 | 24/20/27 | 32/25/23 | 33/29/22 | 221/215/213 | 357/357/363 | 290/280/299 |
 
-  The pre-ignition error varies a lot with the seed (in seed 0 two early L-BFGS rounds
-  went to NaN and were rejected), the runaway is missed in all three.
-- also tried on seed 0, same result as the plain run within ~2 K at every time: adding
-  residual-based points near the edge (x < 8 mm) in the windows after 11 s, and on top of
-  that a data term on the reference T for x < 10 mm. Both left out of the code since they
-  change nothing.
-- tried, not merged: learning only a correction to the erfc conduction solution. Near-edge
-  T got within 6-12 K at 13 s, but whole-cell error got worse (36 K vs 26 K at 13 s) and
-  the runaway was still missed. Not tried: much more training, a bigger network, a baseline
-  that includes the layers.
+  Before the fixes below the same seeds gave 15-30 K (x < 15 mm) at 1 s and 34-70 K at
+  13 s. The whole-cell number did not improve as much: in some seeds the far field drifts
+  20-80 K too hot (mostly the collector at x > 30 mm), window by window.
+- three things were wrong in the PINN and are fixed:
+  1. y went in as plain y, so autograd drops the jump of ky at the layer interfaces and
+     there is no flux continuity (heat gets lost at the collector/electrode interface).
+     A finite-volume solve of exactly that equation ignites at ~26 s instead of 14 s.
+  2. the reaction rate was a free softplus output. It went to ~0 everywhere in the first
+     windows (most of the cell is cold) and never came back, so the SEI regrowth, the main
+     heat source near 500 K, never burned.
+  3. the kinetics residual was divided by 1/dt + r, so skipping a reaction cost at most 1
+     per point. Now 1/dt + sqrt(r/dt).
+- why the runaway is still missed: at 520 K the cell self-heats at ~600 K/s and the step
+  from 600 to 900 K takes 2-3 ms. `ignition_0d.py` runs the same window PINN on an adiabatic 0d
+  cell from 480 K: with 0.1 s windows it is at 557 K at 0.7 s (LSODA: runaway at 0.65 s,
+  977 K), with 1 ms windows it does ignite but loses heat (855 K). The 2d run uses 1 s
+  windows around 14 s, and its maximum T stays at about the 500 K edge temperature, while the
+  reference already has a 520 K self-heating bump at x = 2 mm at 13 s.
+- tried, did not help (none of them ignites): residual-based extra points near the edge and
+  a data term on the reference T for x < 10 mm (both within ~2 K of the plain run, before the
+  fixes), an energy (enthalpy) form of the heat residual, a heat-weighted kinetics residual and
+  a 4x tighter heat residual scale (all three worse before ignition). Not merged: learning
+  only a correction to the erfc conduction solution (whole-cell error 36 K vs 26 K at 13 s).
 - use `reference_fd.py` for any quantitative result.
 - `isc_heat_ramp()` in `pinn.py` is not in the loss yet.
 - `train_pinn_experiment.py` trains with the settings of one block of the yaml (`default` is
